@@ -99,7 +99,7 @@ export async function generateSceneIllustration(
     action: 'ai',
     slotId: ART_SLOT_ID,
   })
-  if (!guard.ok) {
+  if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }
 

@@ -190,7 +190,7 @@ export async function runCompanionStream(input: RunCompanionStreamInput): Promis
     action: 'ai',
     slotId: COMPANION_SLOT_ID,
   })
-  if (!guard.ok) {
+  if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }
 

@@ -1,4 +1,5 @@
 import type { NimiAppScope, NimiRequireRuntimeBlockedResult } from '@nimiplatform/app-shell'
+import { isNimiStorageNotFoundError } from '@nimiplatform/sdk/app'
 import type { NimiJsonValue } from '@nimiplatform/sdk/contracts'
 import { guardNimiRuntime, isNimiConnectionRequiredResult } from './runtime.js'
 import type {
@@ -10,7 +11,6 @@ import type {
 } from './types.js'
 
 export const GUEST_JOURNAL_STORAGE_KEY = 'parchment:nimi:guest-journal:v1'
-export const GUEST_IMPORT_DECISIONS_KEY = 'parchment:nimi:guest-import-decisions:v1'
 
 export const NIMI_SYNC_META_PATH = 'parchment/v1/meta.json'
 export const NIMI_SYNC_JSON_BUNDLE_PATH = 'parchment/v1/bundle.json'
@@ -42,22 +42,6 @@ export type NimiSyncLoadOutcome =
   | { readonly status: 'empty' }
   | { readonly status: 'connection-required'; readonly blocked: NimiRequireRuntimeBlockedResult }
   | { readonly status: 'failed'; readonly message: string }
-
-function isNotFoundError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') {
-    return false
-  }
-  const rec = error as { status?: unknown; code?: unknown; reasonCode?: unknown; message?: unknown }
-  const text = `${String(rec.code ?? '')} ${String(rec.reasonCode ?? '')} ${String(rec.message ?? '')}`.toLowerCase()
-  return (
-    rec.status === 404 ||
-    text.includes('not-found') ||
-    text.includes('not_found') ||
-    text.includes('not found') ||
-    text.includes('enoent') ||
-    text.includes('missing')
-  )
-}
 
 export function sanitizeJournalEntry(raw: unknown): AdventureJournalEntry | null {
   if (!raw || typeof raw !== 'object') {
@@ -118,53 +102,6 @@ export function saveGuestJournalEntries(entries: readonly AdventureJournalEntry[
   catch {
     // Ignore storage quota errors in restricted browser contexts.
   }
-}
-
-export function hasGuestImportDecision(viewKey: string, storage: Storage = localStorage): boolean {
-  try {
-    const raw = storage.getItem(GUEST_IMPORT_DECISIONS_KEY)
-    if (!raw) {
-      return false
-    }
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    return Boolean(parsed && typeof parsed === 'object' && parsed[viewKey])
-  }
-  catch {
-    return false
-  }
-}
-
-export function recordGuestImportDecision(
-  viewKey: string,
-  decision: 'imported' | 'kept-separate',
-  storage: Storage = localStorage,
-): void {
-  try {
-    const raw = storage.getItem(GUEST_IMPORT_DECISIONS_KEY)
-    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
-    const next = parsed && typeof parsed === 'object' ? { ...parsed, [viewKey]: decision } : { [viewKey]: decision }
-    storage.setItem(GUEST_IMPORT_DECISIONS_KEY, JSON.stringify(next))
-  }
-  catch {
-    // Ignore storage quota errors.
-  }
-}
-
-export function mergeJournalEntries(
-  base: readonly AdventureJournalEntry[],
-  incoming: readonly AdventureJournalEntry[],
-): AdventureJournalEntry[] {
-  const byId = new Map<string, AdventureJournalEntry>()
-  for (const entry of base) {
-    byId.set(entry.id, entry)
-  }
-  for (const entry of incoming) {
-    const existing = byId.get(entry.id)
-    if (!existing || entry.updatedAt >= existing.updatedAt) {
-      byId.set(entry.id, entry)
-    }
-  }
-  return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
 /**
@@ -296,7 +233,7 @@ export async function saveBundleToNimiPc(input: {
     feature: 'Nimi PC Journal & Save Sync',
     action: 'storage',
   })
-  if (!guard.ok) {
+  if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }
 
@@ -456,7 +393,7 @@ export async function loadBundleFromNimiPc(options: {
     action: 'storage',
     ...(options.silent ? { silent: true } : {}),
   })
-  if (!guard.ok) {
+  if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }
 
@@ -473,7 +410,7 @@ export async function loadBundleFromNimiPc(options: {
       }
     }
     catch (error) {
-      if (!isNotFoundError(error)) {
+      if (!isNimiStorageNotFoundError(error)) {
         throw error
       }
       return { status: 'empty' }
@@ -528,7 +465,7 @@ export async function loadBundleFromNimiPc(options: {
     }
   }
   catch (error) {
-    if (isNotFoundError(error)) {
+    if (isNimiStorageNotFoundError(error)) {
       return { status: 'empty' }
     }
     if (isNimiConnectionRequiredResult(error)) {

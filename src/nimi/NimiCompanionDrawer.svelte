@@ -6,18 +6,14 @@
     applyParchmentSavesToLocalStorage,
     collectLocalParchmentSaves,
     createJournalEntryId,
-    hasGuestImportDecision,
     loadBundleFromNimiPc,
     loadGuestJournalEntries,
-    mergeJournalEntries,
-    recordGuestImportDecision,
     saveBundleToNimiPc,
     saveGuestJournalEntries,
   } from './journal-storage.js'
   import { stopActiveNarrationPlayback, synthesizeAndPlayNarration } from './narrator-voice.js'
   import {
     abortAllActiveNimiOperations,
-    describeBlockedResult,
     startPassiveNimiShellObserver,
   } from './runtime.js'
   import { buildSceneArtPrompt, generateSceneIllustration } from './scene-art.js'
@@ -31,7 +27,6 @@
     HintLevel,
     NimiCompanionMode,
     NimiCompanionTab,
-    NimiSessionViewState,
     NimiSyncMetaV1,
     ParchmentSavedFileRecord,
     SceneArtAspectRatio,
@@ -42,18 +37,6 @@
   let drawerOpen = false
   let activeTab: NimiCompanionTab = 'guide'
   let darkTheme = false
-
-  // Session state driven passively by <nimi-shell>
-  let session: NimiSessionViewState = {
-    shellReady: false,
-    connected: false,
-    viewKey: null,
-    displayName: null,
-    companionSlot: null,
-    artSlot: null,
-    voiceSlot: null,
-    pendingGuestImport: false,
-  }
 
   // Live transcript & optional sample excerpt
   let snapshot: TranscriptSnapshot = readTranscriptSnapshot()
@@ -93,9 +76,9 @@
   let voiceError = ''
   let activeVoiceController: AbortController | null = null
 
-  // Journal & Sync tab state (guest vs account isolated)
-  let guestEntries: AdventureJournalEntry[] = loadGuestJournalEntries()
-  let accountEntries: AdventureJournalEntry[] = []
+  // Journal & Sync tab state (local browser journal isolated from in-memory private Nimi PC cache)
+  let localEntries: AdventureJournalEntry[] = loadGuestJournalEntries()
+  let nimiAccountEntries: AdventureJournalEntry[] | null = null
   let localSaves: ParchmentSavedFileRecord[] = collectLocalParchmentSaves()
   let lastSyncMeta: NimiSyncMetaV1 | null = null
   let syncBusy = false
@@ -112,7 +95,7 @@
   let transcriptObserver: MutationObserver | null = null
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
 
-  $: activeJournalEntries = session.connected ? accountEntries : guestEntries
+  $: activeJournalEntries = nimiAccountEntries ?? localEntries
   $: storyJournalEntries = activeJournalEntries.filter((entry) => entry.storyKey === snapshot.storyKey)
   $: otherJournalEntries = activeJournalEntries.filter((entry) => entry.storyKey !== snapshot.storyKey)
 
@@ -235,7 +218,7 @@
       suggestedCommands = extractSuggestedCommands(outcome.text)
     }
     else if (outcome.status === 'connection-required') {
-      streamNotice = describeBlockedResult(outcome.blocked)
+      return
     }
     else if (outcome.status === 'cancelled') {
       if (outcome.partialText) {
@@ -299,9 +282,7 @@
     }
     addJournalEntry(entry)
     activeTab = 'journal'
-    syncNotice = session.connected
-      ? 'Added to your account journal (click Save to Nimi PC to back up).'
-      : 'Saved to local Guest Journal (not synced to Nimi PC).'
+    syncNotice = 'Saved to Adventure Journal.'
   }
 
   function cancelArtJob() {
@@ -358,7 +339,7 @@
       artImageMime = outcome.mimeType || 'image/png'
     }
     else if (outcome.status === 'connection-required') {
-      artNotice = describeBlockedResult(outcome.blocked, 'Scene Illustrator')
+      return
     }
     else if (outcome.status === 'cancelled') {
       artNotice = 'Scene illustration cancelled.'
@@ -415,7 +396,7 @@
     }
 
     if (outcome.status === 'connection-required') {
-      voiceNotice = describeBlockedResult(outcome.blocked, 'Narrator Voice')
+      return
     }
     else if (outcome.status === 'cancelled') {
       voiceNotice = 'Narration stopped.'
@@ -426,12 +407,12 @@
   }
 
   function addJournalEntry(entry: AdventureJournalEntry) {
-    if (session.connected) {
-      accountEntries = [entry, ...accountEntries]
+    if (nimiAccountEntries !== null) {
+      nimiAccountEntries = [entry, ...nimiAccountEntries]
     }
     else {
-      guestEntries = [entry, ...guestEntries]
-      saveGuestJournalEntries(guestEntries)
+      localEntries = [entry, ...localEntries]
+      saveGuestJournalEntries(localEntries)
     }
   }
 
@@ -454,38 +435,17 @@
     draftExits = ''
     draftNotes = ''
     syncError = ''
-    syncNotice = session.connected
-      ? 'Entry added in memory. Click Save to Nimi PC to confirm backup.'
-      : 'Entry saved locally in Guest Preview mode (not synced to Nimi PC).'
+    syncNotice = 'Entry added to Adventure Journal.'
   }
 
   function deleteJournalEntry(id: string) {
-    if (session.connected) {
-      accountEntries = accountEntries.filter((entry) => entry.id !== id)
+    if (nimiAccountEntries !== null) {
+      nimiAccountEntries = nimiAccountEntries.filter((entry) => entry.id !== id)
     }
     else {
-      guestEntries = guestEntries.filter((entry) => entry.id !== id)
-      saveGuestJournalEntries(guestEntries)
+      localEntries = localEntries.filter((entry) => entry.id !== id)
+      saveGuestJournalEntries(localEntries)
     }
-  }
-
-  function handleImportGuestJournal() {
-    if (!session.viewKey) {
-      return
-    }
-    accountEntries = mergeJournalEntries(accountEntries, guestEntries)
-    recordGuestImportDecision(session.viewKey, 'imported')
-    session = { ...session, pendingGuestImport: false }
-    syncNotice = `Imported ${guestEntries.length} guest note(s) into this session. Click Save to Nimi PC to persist.`
-  }
-
-  function handleKeepGuestSeparate() {
-    if (!session.viewKey) {
-      return
-    }
-    recordGuestImportDecision(session.viewKey, 'kept-separate')
-    session = { ...session, pendingGuestImport: false }
-    syncNotice = 'Guest notes kept separate in local browser storage.'
   }
 
   async function handleSaveToNimiPc() {
@@ -495,7 +455,7 @@
     syncError = ''
 
     const result = await saveBundleToNimiPc({
-      journalEntries: session.connected ? accountEntries : guestEntries,
+      journalEntries: activeJournalEntries,
       savedFiles: localSaves,
     })
 
@@ -510,7 +470,7 @@
       syncNotice = `Confirmed backup to Nimi PC (${result.meta.journalCount} note(s), ${result.meta.saveFileCount} save file(s), ${kindLabel}).`
     }
     else if (result.status === 'connection-required') {
-      syncNotice = describeBlockedResult(result.blocked, 'Nimi PC Journal & Save Sync')
+      return
     }
     else {
       syncError = result.message
@@ -529,7 +489,7 @@
     syncBusy = false
 
     if (result.status === 'loaded') {
-      accountEntries = result.journalEntries
+      nimiAccountEntries = result.journalEntries
       lastSyncMeta = result.meta
       let restoredSaves = 0
       if (restoreIncludeSaves && result.savedFiles.length > 0) {
@@ -542,7 +502,7 @@
       syncNotice = 'No Parchment backup found on this Nimi PC yet.'
     }
     else if (result.status === 'connection-required') {
-      syncNotice = describeBlockedResult(result.blocked, 'Nimi PC Journal & Save Restore')
+      return
     }
     else {
       syncError = result.message
@@ -565,50 +525,47 @@
 
     // Passive lifecycle bridge for <nimi-shell> (never calls requireNimiRuntime({ silent: false }))
     stopObserver = startPassiveNimiShellObserver({
-      onStateChange: (nextState) => {
-        const pendingGuestImport =
-          nextState.connected &&
-          nextState.viewKey !== null &&
-          guestEntries.length > 0 &&
-          !hasGuestImportDecision(nextState.viewKey)
-        session = {
-          ...nextState,
-          pendingGuestImport,
-        }
-      },
+      onStateChange: () => undefined,
       onAccountConnected: (viewKey) => {
         if (hydratedViewKey === viewKey) {
           return
         }
         hydratedViewKey = viewKey
-        accountEntries = []
         lastSyncMeta = null
 
-        // Passively hydrate account journal metadata & notes into isolated memory.
-        // Never overwrites guest localStorage or local Parchment save files automatically!
+        // Passively read backup metadata only; never overwrites local notes or pops import prompts.
         void loadBundleFromNimiPc({ silent: true, includeSaveBlobs: false }).then((result) => {
           if (hydratedViewKey !== viewKey) {
             return
           }
           if (result.status === 'loaded') {
-            accountEntries = result.journalEntries
             lastSyncMeta = result.meta
           }
         })
       },
+      onTransientDisconnect: () => {
+        // Transient disconnect: abort in-flight AI operations only; preserve story, journal, and outputs.
+        cancelCompanionStream()
+        cancelArtJob()
+        stopNarration()
+      },
       onScopeCleared: () => {
+        // Explicit sign-out / revocation / account switch: clear private in-memory Nimi PC caches only.
         hydratedViewKey = null
         cancelCompanionStream()
         cancelArtJob()
         stopNarration()
         revokeArtUrl()
-        accountEntries = []
+        nimiAccountEntries = null
         lastSyncMeta = null
         streamOutput = ''
         suggestedCommands = []
         streamNotice = ''
+        streamError = ''
         artNotice = ''
+        artError = ''
         voiceNotice = ''
+        voiceError = ''
         syncNotice = ''
         syncError = ''
       },
@@ -723,22 +680,6 @@
         </button>
       </div>
     </header>
-
-    {#if session.pendingGuestImport}
-      <div class="nimi-import-banner" role="region" aria-label="Guest journal import">
-        <p>
-          You have <strong>{guestEntries.length}</strong> local guest journal note(s). Import them into your connected Nimi account?
-        </p>
-        <div class="nimi-inline-actions">
-          <button type="button" class="nimi-primary-btn small" on:click={handleImportGuestJournal}>
-            Import to Account
-          </button>
-          <button type="button" class="nimi-secondary-btn small" on:click={handleKeepGuestSeparate}>
-            Keep Separate
-          </button>
-        </div>
-      </div>
-    {/if}
 
     <div class="nimi-tabs" role="tablist" aria-label="Companion sections">
       <button
@@ -1119,19 +1060,15 @@
         </section>
       {:else}
         <section class="nimi-card">
-          <h3>Nimi PC Journal &amp; Save Sync</h3>
+          <h3>Journal &amp; Save Backup</h3>
           <p class="nimi-muted">
-            {#if session.connected}
-              Connected workspace ({session.displayName ?? 'Nimi PC'}). Use explicit Save / Restore below; large save blobs spill automatically to Nimi Runtime Assets.
-            {:else}
-              Guest Preview mode: notes and Parchment saves stay strictly in local browser storage and are <strong>not</strong> synced to Nimi PC until you connect and save explicitly.
-            {/if}
+            Back up or restore your Adventure Journal notes and Parchment save files with Nimi PC.
           </p>
 
           <div class="nimi-stats-row">
             <div class="nimi-stat">
               <span class="nimi-stat-value">{activeJournalEntries.length}</span>
-              <span class="nimi-stat-label">{session.connected ? 'Account Notes' : 'Guest Notes'}</span>
+              <span class="nimi-stat-label">Journal Notes</span>
             </div>
             <div class="nimi-stat">
               <span class="nimi-stat-value">{localSaves.length}</span>
@@ -1379,20 +1316,6 @@
     border-color: var(--nimi-parch-border);
   }
 
-  .nimi-import-banner {
-    background: var(--nimi-parch-warm-soft);
-    border-bottom: 1px solid var(--nimi-parch-border);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 14px;
-  }
-
-  .nimi-import-banner p {
-    font-size: 12.5px;
-    margin: 0;
-  }
-
   .nimi-tabs {
     background: var(--nimi-parch-surface-alt);
     border-bottom: 1px solid var(--nimi-parch-border);
@@ -1581,7 +1504,6 @@
     color: var(--nimi-parch-danger);
   }
 
-  .nimi-primary-btn.small,
   .nimi-secondary-btn.small {
     font-size: 12px;
     padding: 5px 10px;

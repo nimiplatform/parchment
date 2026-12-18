@@ -20,7 +20,7 @@ All AI model selection and credentials are managed by Nimi Center on your Nimi P
 
 - **Guest Preview mode (before connecting Nimi):** Story playback, Parchment's built-in `SAVE` / `RESTORE` dialog files, and your local Adventure Journal notes remain strictly in your local browser storage and are **not** synced to your Nimi PC.
 - **Connected Nimi PC mode:** Use explicit **Save to Nimi PC** and **Restore from Nimi PC** actions inside the **Journal & Sync** tab to back up your Adventure Journal notes and Parchment save files to Nimi Runtime managed storage (`storage.json`, automatically spilling larger save bundles to `storage.assets`).
-- **Account isolation:** Guest local journal notes and authenticated Nimi PC synced caches are kept separate. If non-empty guest journal notes exist when you connect a Nimi account, Parchment prompts you once to explicitly import them or keep them separate—never merging silently. Signing out or revoking authorization immediately cancels active AI streams/jobs, stops audio playback, and clears authenticated in-memory caches.
+- **Account isolation:** Local browser journal notes and restored Nimi PC journal snapshots are kept strictly separate. Connecting or transiently losing your Nimi PC connection never interrupts your active story or wipes local notes; use explicit **Save to Nimi PC** and **Restore from Nimi PC** actions whenever you want to back up or load from Nimi PC. Signing out or revoking authorization immediately cancels active AI streams/jobs, stops audio playback, and clears private Nimi PC in-memory caches.
 
 ## Known limitations
 

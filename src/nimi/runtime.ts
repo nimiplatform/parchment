@@ -1,13 +1,13 @@
 import {
   getNimiShell,
   isNimiConnectionRequiredResult,
+  isNimiSlotReady,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   requireNimiRuntime,
   waitForNimiShell,
-  type NimiRequireRuntimeBlockedResult,
   type NimiRequireRuntimeOptions,
-  type NimiRequireRuntimeReason,
   type NimiRequireRuntimeResult,
+  type NimiScopeChangeReason,
   type NimiShellElement,
 } from '@nimiplatform/app-shell'
 import {
@@ -17,9 +17,16 @@ import {
   type NimiSessionViewState,
 } from './types.js'
 
-export { isNimiConnectionRequiredResult, NIMI_CONNECTION_REQUIRED_REASON_CODE }
+export { isNimiConnectionRequiredResult, isNimiSlotReady, NIMI_CONNECTION_REQUIRED_REASON_CODE }
 
 export type RequireRuntimeFn = (options?: NimiRequireRuntimeOptions) => Promise<NimiRequireRuntimeResult>
+
+export type ScopeClearReason =
+  | 'signed-out'
+  | 'revoked'
+  | 'manual-disconnect'
+  | 'session-changed'
+  | 'account-switched'
 
 let customRequireRuntime: RequireRuntimeFn | null = null
 const activeCancelHandlers = new Set<() => void>()
@@ -48,7 +55,7 @@ export function abortAllActiveNimiOperations(): number {
       cancel()
     }
     catch {
-      // Best-effort cancellation during sign-out or revocation teardown.
+      // Best-effort cancellation during disconnect, sign-out, or revocation teardown.
     }
   }
   return handlers.length
@@ -58,42 +65,34 @@ export function getActiveNimiOperationCount(): number {
   return activeCancelHandlers.size
 }
 
-export function formatSlotLabel(slotId?: string): string {
-  if (slotId === ART_SLOT_ID) {
-    return 'Scene Illustrator (art)'
+/**
+ * Determines whether a `nimi:scope-change` event with `scope === null` represents
+ * a transient disconnect where user workspace state and private caches should be
+ * retained (aborting only active in-flight AI operations).
+ *
+ * Only explicit sign-out, revocation, or non-retained disconnects (`retained === false`)
+ * clear in-memory private Nimi PC caches.
+ */
+export function isTransientScopeDisconnect(detail?: {
+  readonly retained?: boolean
+  readonly reason?: NimiScopeChangeReason | string
+} | null): boolean {
+  if (!detail) {
+    return true
   }
-  if (slotId === VOICE_SLOT_ID) {
-    return 'Narrator Voice (voice)'
+  if (detail.reason === 'signed-out' || detail.reason === 'revoked') {
+    return false
   }
-  return 'AI Story Companion (companion)'
+  if (detail.retained === true || detail.reason === 'transient-disconnect') {
+    return true
+  }
+  if (detail.retained === false || detail.reason === 'manual-disconnect') {
+    return false
+  }
+  return true
 }
 
-export function formatConnectionRequiredMessage(
-  reason: NimiRequireRuntimeReason,
-  feature?: string,
-  slotId?: string,
-): string {
-  if (reason === 'slot-unconfigured' || reason === 'slot-blocked') {
-    const label = formatSlotLabel(slotId)
-    return `Configure an available model for ${label} in Nimi Center before using ${feature ?? 'this feature'}.`
-  }
-  if (reason === 'revoked') {
-    return 'Your Nimi PC authorization was revoked or paused. Reconnect your Nimi PC in Nimi Center to continue.'
-  }
-  if (reason === 'connecting') {
-    return 'Connecting to your Nimi PC… please try again in a moment.'
-  }
-  return `Connect your Nimi PC in Nimi Center to use ${feature ?? 'this feature'}.`
-}
-
-export function describeBlockedResult(result: NimiRequireRuntimeBlockedResult, feature?: string): string {
-  return formatConnectionRequiredMessage(result.reason, feature, result.slotId)
-}
-
-export function readPassiveShellState(
-  shell: NimiShellElement | null,
-  pendingGuestImport = false,
-): NimiSessionViewState {
+export function readPassiveShellState(shell: NimiShellElement | null): NimiSessionViewState {
   if (!shell) {
     return {
       shellReady: false,
@@ -101,9 +100,11 @@ export function readPassiveShellState(
       viewKey: null,
       displayName: null,
       companionSlot: null,
+      companionSlotReady: false,
       artSlot: null,
+      artSlotReady: false,
       voiceSlot: null,
-      pendingGuestImport: false,
+      voiceSlotReady: false,
     }
   }
 
@@ -116,16 +117,21 @@ export function readPassiveShellState(
     snapshot?.identity?.status === 'signed-in'
       ? snapshot.identity.user?.displayName ?? snapshot.runtime?.displayName ?? null
       : null
+  const companionSlot = shell.getSlotState(COMPANION_SLOT_ID)
+  const artSlot = shell.getSlotState(ART_SLOT_ID)
+  const voiceSlot = shell.getSlotState(VOICE_SLOT_ID)
 
   return {
     shellReady: Boolean(shell.ready),
     connected,
     viewKey,
     displayName,
-    companionSlot: shell.getSlotState(COMPANION_SLOT_ID),
-    artSlot: shell.getSlotState(ART_SLOT_ID),
-    voiceSlot: shell.getSlotState(VOICE_SLOT_ID),
-    pendingGuestImport: connected && pendingGuestImport,
+    companionSlot,
+    companionSlotReady: isNimiSlotReady(companionSlot),
+    artSlot,
+    artSlotReady: isNimiSlotReady(artSlot),
+    voiceSlot,
+    voiceSlotReady: isNimiSlotReady(voiceSlot),
   }
 }
 
@@ -151,7 +157,8 @@ export function attachNimiShellKeyboardIsolation(shell: EventTarget): () => void
 
 export interface PassiveShellObserverOptions {
   readonly onStateChange: (state: NimiSessionViewState, shell: NimiShellElement | null) => void
-  readonly onScopeCleared: (reason: 'scope-null' | 'revoked' | 'account-switched') => void
+  readonly onScopeCleared: (reason: ScopeClearReason) => void
+  readonly onTransientDisconnect?: () => void
   readonly onAccountConnected?: (viewKey: string) => void
   readonly resolveShell?: () => Promise<NimiShellElement | null>
 }
@@ -174,14 +181,34 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
   }
 
   const handleScopeChange = (event: Event) => {
-    const detail = (event as CustomEvent<{ scope?: unknown; viewKey?: string | null }>).detail
+    const detail = (
+      event as CustomEvent<{
+        scope?: unknown
+        viewKey?: string | null
+        retained?: boolean
+        reason?: NimiScopeChangeReason
+      }>
+    ).detail
     const nextScope = detail && 'scope' in detail ? detail.scope : attachedShell?.scope ?? null
     const nextViewKey = detail?.viewKey ?? (nextScope ? attachedShell?.scope?.viewKey ?? null : null)
 
     if (!nextScope) {
       abortAllActiveNimiOperations()
+      if (isTransientScopeDisconnect(detail)) {
+        options.onTransientDisconnect?.()
+        emitState()
+        return
+      }
       previousViewKey = null
-      options.onScopeCleared('scope-null')
+      const clearReason: ScopeClearReason =
+        detail?.reason === 'revoked'
+          ? 'revoked'
+          : detail?.reason === 'signed-out'
+            ? 'signed-out'
+            : detail?.reason === 'manual-disconnect'
+              ? 'manual-disconnect'
+              : 'session-changed'
+      options.onScopeCleared(clearReason)
       emitState()
       return
     }
@@ -206,6 +233,7 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
 
   const handleDisconnected = () => {
     abortAllActiveNimiOperations()
+    options.onTransientDisconnect?.()
     emitState()
   }
 

@@ -22,9 +22,11 @@ export interface NimiSessionViewState {
   readonly viewKey: string | null
   readonly displayName: string | null
   readonly companionSlot: NimiShellSlotState | null
+  readonly companionSlotReady: boolean
   readonly artSlot: NimiShellSlotState | null
+  readonly artSlotReady: boolean
   readonly voiceSlot: NimiShellSlotState | null
-  readonly pendingGuestImport: boolean
+  readonly voiceSlotReady: boolean
 }
 
 export interface TranscriptSnapshot {

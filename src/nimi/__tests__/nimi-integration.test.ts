@@ -5,6 +5,7 @@ import type {
   NimiRequireRuntimeOptions,
   NimiRequireRuntimeResult,
   NimiShellElement,
+  NimiShellSlotState,
 } from '@nimiplatform/app-shell'
 import type {
   NimiLocalAppScenarioJob,
@@ -20,13 +21,11 @@ import {
   applyParchmentSavesToLocalStorage,
   collectLocalParchmentSaves,
   GUEST_JOURNAL_STORAGE_KEY,
-  hasGuestImportDecision,
   loadBundleFromNimiPc,
   loadGuestJournalEntries,
   NIMI_SYNC_ASSET_BUNDLE_PATH,
   NIMI_SYNC_JSON_BUNDLE_PATH,
   NIMI_SYNC_META_PATH,
-  recordGuestImportDecision,
   saveBundleToNimiPc,
   saveGuestJournalEntries,
 } from '../journal-storage.js'
@@ -40,7 +39,10 @@ import {
   abortAllActiveNimiOperations,
   attachNimiShellKeyboardIsolation,
   getActiveNimiOperationCount,
+  isNimiSlotReady,
+  isTransientScopeDisconnect,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
+  readPassiveShellState,
   registerActiveNimiOperation,
   setRequireRuntimeOverride,
   startPassiveNimiShellObserver,
@@ -70,6 +72,7 @@ function makeMockShell(options: {
   connected?: boolean
   viewKey?: string | null
   openCenterSpy?: ReturnType<typeof vi.fn>
+  slots?: Record<string, NimiShellSlotState | null>
 } = {}): NimiShellElement & EventTarget {
   const target = new EventTarget()
   const controller = new AbortController()
@@ -100,7 +103,7 @@ function makeMockShell(options: {
           identity: { status: 'signed-out', viewKey: null, user: null },
           runtime: { status: 'disconnected', displayName: null },
         },
-    getSlotState: vi.fn().mockReturnValue(null),
+    getSlotState: vi.fn((slotId: string) => options.slots?.[slotId] ?? null),
     openCenter: options.openCenterSpy ?? vi.fn(),
   }) as unknown as NimiShellElement & EventTarget
 }
@@ -203,6 +206,42 @@ describe('Guest-preview passive startup & keyboard isolation', () => {
     expect(openCenterSpy).not.toHaveBeenCalled()
     expect(requireSpy).not.toHaveBeenCalled()
     stop()
+  })
+
+  it('derives slot readiness via official isNimiSlotReady helper', () => {
+    const readySlot: NimiShellSlotState = {
+      slotId: 'companion',
+      capabilityContract: 'text.generate',
+      label: 'AI Story Companion',
+      modelName: 'gpt-4o-mini',
+      source: 'cloud',
+      posture: 'cloud-configured',
+      ready: true,
+    }
+    const unconfiguredSlot: NimiShellSlotState = {
+      slotId: 'art',
+      capabilityContract: 'image.generate',
+      label: 'Scene Illustrator',
+      modelName: '',
+      source: 'unset',
+      posture: 'unconfigured',
+      ready: false,
+    }
+    const shell = makeMockShell({
+      connected: true,
+      slots: {
+        companion: readySlot,
+        art: unconfiguredSlot,
+        voice: null,
+      },
+    })
+
+    const state = readPassiveShellState(shell)
+    expect(isNimiSlotReady(readySlot)).toBe(true)
+    expect(isNimiSlotReady(unconfiguredSlot)).toBe(false)
+    expect(state.companionSlotReady).toBe(true)
+    expect(state.artSlotReady).toBe(false)
+    expect(state.voiceSlotReady).toBe(false)
   })
 
   it('prevents keystrokes inside Companion root and <nimi-shell> from bubbling to document (protecting GlkOte focus)', () => {
@@ -687,15 +726,47 @@ describe('Nimi PC storage sync, asset spilling, and strict guest/revocation isol
     expect(collected[0].encodedData).toBe('ENCODED_ZORK_SAVE')
   })
 
-  it('aborts active operations and triggers scope cleanup on nimi:revoked and nimi:scope-change(null) without touching guest storage', async () => {
+  it('treats official Nimi storage not-found errors as empty and surfaces other storage errors', async () => {
+    const readJson = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('missing meta'), { reasonCode: 'APP_STORAGE_ENTRY_NOT_FOUND' }))
+      .mockRejectedValueOnce(Object.assign(new Error('not found'), { code: 'not-found' }))
+      .mockRejectedValueOnce(Object.assign(new Error('grpc missing'), { grpcCode: 5 }))
+      .mockRejectedValueOnce(Object.assign(new Error('disk missing sector'), { code: 'APP_STORAGE_IO_ERROR' }))
+
+    setRequireRuntimeOverride(async () => ({
+      ok: true,
+      scope: {
+        viewKey: 'acct-1',
+        signal: new AbortController().signal,
+        client: { storage: { readJson } },
+      } as unknown as NimiAppScope,
+    }))
+
+    expect(await loadBundleFromNimiPc()).toEqual({ status: 'empty' })
+    expect(await loadBundleFromNimiPc()).toEqual({ status: 'empty' })
+    expect(await loadBundleFromNimiPc()).toEqual({ status: 'empty' })
+
+    const failed = await loadBundleFromNimiPc()
+    expect(failed.status).toBe('failed')
+    if (failed.status === 'failed') {
+      expect(failed.message).toContain('disk missing sector')
+    }
+  })
+
+  it('preserves user workspace on transient nimi:scope-change disconnects and only clears private cache on explicit sign-out or revocation', async () => {
     saveGuestJournalEntries(sampleJournal)
     expect(localStorage.getItem(GUEST_JOURNAL_STORAGE_KEY)).toBeTruthy()
-    expect(hasGuestImportDecision('user-1:pc-1')).toBe(false)
-    recordGuestImportDecision('user-1:pc-1', 'kept-separate')
-    expect(hasGuestImportDecision('user-1:pc-1')).toBe(true)
+
+    expect(isTransientScopeDisconnect({ retained: true, reason: 'transient-disconnect' })).toBe(true)
+    expect(isTransientScopeDisconnect({ retained: false, reason: 'signed-out' })).toBe(false)
+    expect(isTransientScopeDisconnect({ retained: false, reason: 'revoked' })).toBe(false)
+    expect(isTransientScopeDisconnect({ retained: false, reason: 'manual-disconnect' })).toBe(false)
+    expect(isTransientScopeDisconnect({})).toBe(true)
 
     const shell = makeMockShell({ connected: true, viewKey: 'user-1:pc-1' })
     const onScopeCleared = vi.fn()
+    const onTransientDisconnect = vi.fn()
     const cancelSpy = vi.fn()
     registerActiveNimiOperation(cancelSpy)
     expect(getActiveNimiOperationCount()).toBe(1)
@@ -703,32 +774,59 @@ describe('Nimi PC storage sync, asset spilling, and strict guest/revocation isol
     const stop = startPassiveNimiShellObserver({
       resolveShell: async () => shell,
       onStateChange: vi.fn(),
+      onTransientDisconnect,
       onScopeCleared,
     })
 
     await Promise.resolve()
     await Promise.resolve()
 
-    shell.dispatchEvent(new CustomEvent('nimi:revoked'))
+    // 1. Transient disconnect: aborts active AI operation ONLY, NEVER clears private cache or workspace!
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: 'user-1:pc-1', retained: true, reason: 'transient-disconnect' },
+      }),
+    )
     expect(cancelSpy).toHaveBeenCalledTimes(1)
     expect(getActiveNimiOperationCount()).toBe(0)
-    expect(onScopeCleared).toHaveBeenCalledWith('revoked')
+    expect(onTransientDisconnect).toHaveBeenCalledTimes(1)
+    expect(onScopeCleared).not.toHaveBeenCalled()
 
-    // Register another operation and dispatch scope-change -> null
+    // 2. Explicit sign-out: aborts active operations AND clears private Nimi PC cache
     const cancelSpy2 = vi.fn()
     registerActiveNimiOperation(cancelSpy2)
-    shell.dispatchEvent(new CustomEvent('nimi:scope-change', { detail: { scope: null, viewKey: null } }))
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: null, retained: false, reason: 'signed-out' },
+      }),
+    )
     expect(cancelSpy2).toHaveBeenCalledTimes(1)
-    expect(onScopeCleared).toHaveBeenCalledWith('scope-null')
+    expect(onScopeCleared).toHaveBeenCalledWith('signed-out')
 
-    // Guest local journal must remain strictly untouched and isolated!
+    // 3. Explicit revocation: aborts active operations AND clears private Nimi PC cache
+    const cancelSpy3 = vi.fn()
+    registerActiveNimiOperation(cancelSpy3)
+    shell.dispatchEvent(new CustomEvent('nimi:revoked'))
+    expect(cancelSpy3).toHaveBeenCalledTimes(1)
+    expect(onScopeCleared).toHaveBeenCalledWith('revoked')
+
+    // Local browser journal must remain strictly untouched and isolated!
     expect(loadGuestJournalEntries()).toEqual(sampleJournal)
     stop()
   })
 
-  it('mounts NimiCompanionDrawer silently in guest preview, renders declared slot pills, and isolates drawer typing', async () => {
+  it('mounts NimiCompanionDrawer non-intrusively without status badges, guest-import nag banners, or redundant connection-required notices', async () => {
+    saveGuestJournalEntries(sampleJournal)
+    const requireSpy = vi.fn(async () => makeBlockedResult('disconnected', 'companion'))
+    setRequireRuntimeOverride(requireSpy)
+
     const docKeydownSpy = vi.fn()
     document.addEventListener('keydown', docKeydownSpy)
+
+    const fakeShell = makeMockShell({ connected: false })
+    const shellHost = document.createElement('nimi-shell')
+    Object.assign(shellHost, fakeShell)
+    document.body.appendChild(shellHost)
 
     const root = document.createElement('div')
     root.id = 'nimi-companion-root'
@@ -737,18 +835,41 @@ describe('Nimi PC storage sync, asset spilling, and strict guest/revocation isol
     const drawer = mountNimiCompanion()
     expect(drawer).not.toBeNull()
 
-    // Collapsed by default; Companion toggle button is visible without duplicate connection status badges
+    // Passive startup: never calls requireNimiRuntime or openCenter; zero status badges or nag banners
+    expect(requireSpy).not.toHaveBeenCalled()
+    expect(fakeShell.openCenter).not.toHaveBeenCalled()
     const toggleBtn = root.querySelector<HTMLButtonElement>('.nimi-companion-toggle')
     expect(toggleBtn).not.toBeNull()
     expect(root.querySelector('#nimi-companion-drawer')).toBeNull()
+    expect(root.textContent).not.toMatch(/Connected to Nimi|Guest Preview Mode|Not connected to Nimi/i)
 
-    // Open drawer -> Guide tab shows <nimi-model-pill slot-id="companion">
+    // Open drawer -> Guide tab shows <nimi-model-pill slot-id="companion"> and no import banner
     toggleBtn!.click()
     await Promise.resolve()
 
     const aside = root.querySelector('#nimi-companion-drawer')
     expect(aside).not.toBeNull()
+    expect(root.querySelector('.nimi-import-banner')).toBeNull()
     expect(root.querySelector('nimi-model-pill[slot-id="companion"]')).not.toBeNull()
+
+    // Triggering an on-demand AI action while disconnected returns silently on connection-required (no redundant notice/error)
+    const sampleBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Load sample excerpt'),
+    )
+    sampleBtn?.click()
+    await Promise.resolve()
+
+    const hintBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Spoiler-Free Hint'),
+    )
+    expect(hintBtn).toBeDefined()
+    hintBtn!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(requireSpy).toHaveBeenCalledWith(expect.objectContaining({ action: 'ai', slotId: 'companion' }))
+    expect(root.querySelector('.nimi-notice')).toBeNull()
+    expect(root.querySelector('.nimi-error')).toBeNull()
 
     // Typing inside the Companion command input must NOT bubble to document (GlkOte safety)
     const cmdInput = root.querySelector<HTMLInputElement>('input[type="text"]')
@@ -765,7 +886,118 @@ describe('Nimi PC storage sync, asset spilling, and strict guest/revocation isol
     expect(root.querySelector('nimi-model-pill[slot-id="art"]')).not.toBeNull()
     expect(root.querySelector('nimi-model-pill[slot-id="voice"]')).not.toBeNull()
 
+    // Switch to Journal & Sync tab -> shows journal notes without Guest Preview Mode / Connected to Nimi chrome
+    const journalTab = tabs.find((btn) => btn.textContent?.includes('Journal'))
+    expect(journalTab).toBeDefined()
+    journalTab!.click()
+    await Promise.resolve()
+
+    expect(aside!.textContent).not.toMatch(/Connected to Nimi|Connected workspace|Guest Preview mode|Guest Notes/i)
+    expect(aside!.textContent).toContain('Brass lantern on oak table.')
+
+    // Transient disconnect on <nimi-shell> must NOT wipe the visible journal notes
+    shellHost.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: 'user-1:pc-1', retained: true, reason: 'transient-disconnect' },
+      }),
+    )
+    await Promise.resolve()
+    expect(aside!.textContent).toContain('Brass lantern on oak table.')
+
+    // Clicking Save to Nimi PC while disconnected returns silently on connection-required
+    const saveBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Save to Nimi PC'),
+    )
+    expect(saveBtn).toBeDefined()
+    saveBtn!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(root.querySelector('.nimi-notice')).toBeNull()
+    expect(root.querySelector('.nimi-error')).toBeNull()
+
     unmountNimiCompanion()
     document.removeEventListener('keydown', docKeydownSpy)
+  })
+
+  it('retains restored Nimi PC journal across transient disconnect and clears private cache only on explicit sign-out', async () => {
+    saveGuestJournalEntries(sampleJournal)
+    const privateEntry: AdventureJournalEntry = {
+      id: 'cloud-1',
+      storyKey: 'lantern-keep',
+      storyTitle: 'Lantern Keep',
+      location: 'Cellar Vault',
+      exits: 'South: Stairs',
+      notes: 'Private Nimi PC note.',
+      createdAt: '2026-12-18T01:00:00.000Z',
+      updatedAt: '2026-12-18T01:00:00.000Z',
+    }
+    const { storage } = createInMemoryRuntimeStorage()
+    setRequireRuntimeOverride(async () => ({
+      ok: true,
+      scope: {
+        viewKey: 'user-1:pc-1',
+        signal: new AbortController().signal,
+        client: { storage },
+      } as unknown as NimiAppScope,
+    }))
+    await saveBundleToNimiPc({ journalEntries: [privateEntry], savedFiles: [] })
+
+    const fakeShell = makeMockShell({ connected: true, viewKey: 'user-1:pc-1' })
+    const shellHost = document.createElement('nimi-shell')
+    Object.assign(shellHost, fakeShell)
+    document.body.appendChild(shellHost)
+
+    const root = document.createElement('div')
+    root.id = 'nimi-companion-root'
+    document.body.appendChild(root)
+
+    mountNimiCompanion()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Open drawer -> no forced guest-import banner even when connected with local notes!
+    root.querySelector<HTMLButtonElement>('.nimi-companion-toggle')!.click()
+    await Promise.resolve()
+    expect(root.querySelector('.nimi-import-banner')).toBeNull()
+
+    // Switch to Journal & Sync and explicitly restore from Nimi PC
+    const journalTab = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((btn) =>
+      btn.textContent?.includes('Journal'),
+    )
+    journalTab!.click()
+    await Promise.resolve()
+
+    const restoreBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Restore from Nimi PC'),
+    )
+    restoreBtn!.click()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const aside = root.querySelector('#nimi-companion-drawer')!
+    expect(aside.textContent).toContain('Private Nimi PC note.')
+
+    // Transient disconnect: private restored journal & sync metadata MUST remain intact!
+    shellHost.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: 'user-1:pc-1', retained: true, reason: 'transient-disconnect' },
+      }),
+    )
+    await Promise.resolve()
+    expect(aside.textContent).toContain('Private Nimi PC note.')
+    expect(aside.textContent).toContain('Confirmed on Nimi PC:')
+
+    // Explicit sign-out: clears private Nimi PC cache and restores local journal view without wiping localStorage!
+    shellHost.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: null, retained: false, reason: 'signed-out' },
+      }),
+    )
+    await Promise.resolve()
+    expect(aside.textContent).not.toContain('Private Nimi PC note.')
+    expect(aside.textContent).not.toContain('Confirmed on Nimi PC:')
+    expect(aside.textContent).toContain('Brass lantern on oak table.')
+    expect(loadGuestJournalEntries()).toEqual(sampleJournal)
+
+    unmountNimiCompanion()
   })
 })
