@@ -1,0 +1,135 @@
+/* Nimi Story Companion styling — light & dark adaptive, never duplicates <nimi-shell> status */
+
+:root {
+  --nimi-parch-surface: #fbf9f4;
+  --nimi-parch-surface-alt: #f2ede2;
+  --nimi-parch-border: #dcd2be;
+  --nimi-parch-ink: #221e19;
+  --nimi-parch-muted: #655b4e;
+  --nimi-parch-accent: #184e84;
+  --nimi-parch-accent-fg: #ffffff;
+  --nimi-parch-accent-soft: #e6eff8;
+  --nimi-parch-warm: #9a5b20;
+  --nimi-parch-warm-soft: #f7ebdc;
+  --nimi-parch-danger: #a62b2b;
+  --nimi-parch-danger-soft: #fdecec;
+  --nimi-parch-shadow: 0 12px 32px rgba(28, 22, 14, 0.14);
+}
+
+[data-theme="dark"] {
+  --nimi-parch-surface: #18181b;
+  --nimi-parch-surface-alt: #222227;
+  --nimi-parch-border: #34343d;
+  --nimi-parch-ink: #e5e2db;
+  --nimi-parch-muted: #9e9a90;
+  --nimi-parch-accent: #6da5e2;
+  --nimi-parch-accent-fg: #0c141f;
+  --nimi-parch-accent-soft: #1e2c3e;
+  --nimi-parch-warm: #dda15e;
+  --nimi-parch-warm-soft: #312519;
+  --nimi-parch-danger: #f08080;
+  --nimi-parch-danger-soft: #3a1f22;
+  --nimi-parch-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* Smoothly shift Parchment's #gameport when companion drawer is docked on desktop */
+#gameport {
+  transition: right 0.2s ease;
+}
+
+@media screen and (min-width: 1024px) {
+  body.nimi-companion-open #gameport {
+    right: 396px;
+  }
+}
+
+/* Polished Parchment landing page enhancements while preserving classic simplicity */
+#about {
+  box-sizing: border-box;
+  margin: 0 auto;
+  max-width: 560px;
+  padding: 56px 24px 32px;
+}
+
+#about h1 {
+  font-family: var(--glkote-prop-family, Georgia, serif);
+  font-size: 2.1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0 0 10px;
+}
+
+#about p {
+  line-height: 1.55;
+}
+
+#about a {
+  color: var(--nimi-parch-accent);
+}
+
+#play-url {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin: 18px 0 6px;
+}
+
+#play-url-input {
+  background: var(--nimi-parch-surface);
+  border: 1px solid var(--nimi-parch-border);
+  border-radius: 8px;
+  color: var(--nimi-parch-ink);
+  font-size: 14px;
+  padding: 8px 12px;
+  width: 280px;
+}
+
+#play-url-button {
+  background: var(--nimi-parch-accent);
+  border: none;
+  border-radius: 8px;
+  color: var(--nimi-parch-accent-fg);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 8px 16px;
+}
+
+#custom-file-upload {
+  background: var(--nimi-parch-surface-alt);
+  border: 1px dashed var(--nimi-parch-border);
+  border-radius: 12px;
+  color: var(--nimi-parch-accent);
+  display: block;
+  margin: 18px auto 8px;
+  max-width: 420px;
+  padding: 14px 18px;
+  text-decoration: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+#custom-file-upload:hover,
+#custom-file-upload:focus-visible,
+body.parchment-drag-over #custom-file-upload {
+  background: var(--nimi-parch-accent-soft);
+  border-color: var(--nimi-parch-accent);
+  outline: none;
+}
+
+#custom-file-upload p {
+  margin: 0;
+  font-weight: 500;
+}
+
+.parchment-formats-hint {
+  color: var(--nimi-parch-muted);
+  font-size: 12.5px;
+  margin-top: 8px;
+}
+
+#nimi-companion-root {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--nimi-parch-ink);
+}

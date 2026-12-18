@@ -3,6 +3,12 @@ Parchment
 
 Parchment is the Interactive Fiction player for the web. To play a story with Parchment go to <https://iplayif.com>!
 
+> **Nimi App Adaptation (`nimiplatform/parchment`, branch `nimi`)**
+> - **Upstream:** <https://github.com/curiousdannii/parchment> (MIT License)
+> - **Baseline commit:** `926e4f75908301a07aeb4acb21eec2d7247fcd06`
+> - **Adaptation summary:** Preserves 100% of Parchment's Z-Machine, Glulx, TADS, Hugo, and ADRIFT local storyfile playback, local browser saves, and instant Guest Preview cold open, wrapped with Vite + `@nimiplatform/app-tools` (`managed-web` + `web` carriers), `<nimi-shell>`, a collapsible **Nimi Story Companion** side panel (`companion` text hints/translation/parser command helper/recap, optional `art` scene illustrator, optional `voice` narrator TTS), and explicit Nimi PC Adventure Journal & Save Sync (`scope.client.storage` with `storage.assets` spilling and strict guest/account isolation).
+> - **Local development:** `pnpm install`, `pnpm run build`, `pnpm run build:web`, `pnpm run test:app`, `pnpm exec nimi-app check`, `pnpm exec nimi-app pack --target desktop-universal`.
+
 ![IFTF logo](tools/iftf-logo.png)
 
 Parchment is made with the support of [a grant](https://blog.iftechfoundation.org/2024-02-18-announcing-iftf-grant-recipients.html) from the [Interactive Fiction Technology Foundation](https://iftechfoundation.org/).

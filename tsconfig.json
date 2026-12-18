@@ -3,22 +3,24 @@
     "compilerOptions": {
         "esModuleInterop": true,
         "isolatedModules": true,
-        "module": "nodenext",
-        "moduleResolution": "nodenext",
+        "module": "esnext",
+        "moduleResolution": "bundler",
         "plugins": [
-            {"name": "typescript-plugin-css-modules"},
+            {"name": "typescript-plugin-css-modules"}
         ],
         "resolveJsonModule": true,
         "rootDir": "src",
         "strict": true,
         "target": "esnext",
-        "types": ["jquery", "svelte"],
+        "types": ["jquery", "node", "svelte", "vite/client"],
         "verbatimModuleSyntax": true
     },
     "include": [
         "src/upstream/asyncglk/src/global.d.ts",
         "src/types.d.ts",
+        "src/main.ts",
         "src/common/**/*",
+        "src/nimi/**/*",
         "src/inform7/*",
         "src/iplayif.com/app/src/*",
         "src/tools/*"

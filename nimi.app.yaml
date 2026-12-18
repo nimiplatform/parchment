@@ -1,0 +1,63 @@
+schema_version: 2
+app_id: io.github.nimiplatform.parchment
+profile: standalone
+manifest_role: submitted-input
+carriers:
+  - managed-web
+  - web
+locales:
+  en:
+    display_name: Parchment
+    summary: Interactive Fiction player for Z-Machine, Glulx, TADS, Hugo, and ADRIFT storyfiles with a Nimi AI Story Companion, optional scene illustrator and narrator voice, and Nimi PC adventure journal and save sync.
+  zh:
+    display_name: Parchment 互动小说
+    summary: 支持 Z-Machine、Glulx、TADS、Hugo 与 ADRIFT 互动小说文件的经典阅读播放器，内置 Nimi AI 剧透安全助手、场景插画、旁白朗读与 Nimi PC 冒险日志和存档同步。
+surface_tone: auto
+access_mode: guest-preview
+public_slug: parchment
+routing_mode: spa
+app_access:
+  - runtime.consume
+ai_slots:
+  - slot_id: companion
+    capability_contract: text.generate
+    label: AI Story Companion
+    description: Spoiler-free hints, bilingual translation/glossary, natural-language parser command helper, and live adventure journal/map recap grounded on recent story transcript.
+    required: true
+  - slot_id: art
+    capability_contract: image.generate
+    label: Scene Illustrator
+    description: Optional atmospheric scene illustration generated from the current room description and recent story transcript.
+    required: false
+  - slot_id: voice
+    capability_contract: audio.synthesize
+    label: Narrator Voice
+    description: Optional Nimi TTS narrator playback that reads aloud the latest story passage.
+    required: false
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4409
+  web:
+    command: pnpm run dev:web
+    local_port: 4409
+metadata:
+  icon: assets/icon.png
+  homepage_url: https://github.com/nimiplatform/parchment
+  support_url: https://github.com/nimiplatform/parchment/issues

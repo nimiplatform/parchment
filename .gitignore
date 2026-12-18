@@ -1,4 +1,8 @@
 dist
+dist-web
+.vite
+.nimi/local
+*.nimiapp
 node_modules
 package-lock.json
 tests/ifsitegen.py
@@ -8,3 +12,6 @@ tools/*.js
 /*.js
 /*.ulx
 /*.z5
+
+**/.vite/
+

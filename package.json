@@ -13,6 +13,7 @@
   },
   "homepage": "https://github.com/curiousdannii/parchment#readme",
   "type": "module",
+  "packageManager": "pnpm@10.34.9",
   "dependencies": {
     "@audio/decode-aiff": "^1.1.0",
     "@audio/decode-vorbis": "^1.0.0",
@@ -25,7 +26,9 @@
     "js-cookie": "^3.0.1",
     "lodash-es": "^4.17.21",
     "path-browserify-esm": "^1.0.4",
-    "pretty-bytes": "^7.0.0"
+    "pretty-bytes": "^7.0.0",
+    "@nimiplatform/sdk": "^0.26.0",
+    "@nimiplatform/app-shell": "^0.26.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
@@ -36,12 +39,14 @@
     "@types/js-cookie": "^3.0.0",
     "@types/lodash-es": "^4.17.5",
     "@types/minimist": "^1.2.2",
+    "@types/node": "^24.0.0",
     "@typescript-eslint/parser": "~8.65.0",
     "esbuild": "^0.28.0",
     "esbuild-svelte": "^0.9.0",
     "eslint": "^10.0.0",
     "eslint-plugin-compat": "^7.0.0",
     "eslint-plugin-svelte": "^3.0.0",
+    "jsdom": "^25.0.1",
     "minimist": "^1.2.6",
     "regtest-html": "^0.1.4",
     "svelte": "^4.2.19",
@@ -49,17 +54,31 @@
     "svelte-preprocess": "^6.0.5",
     "typescript": "~6.0.0",
     "typescript-eslint": "~8.65.0",
-    "typescript-plugin-css-modules": "^5.2.0"
+    "typescript-plugin-css-modules": "^5.2.0",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2",
+    "@nimiplatform/app-tools": "^0.17.0",
+    "@nimiplatform/nimi-coding": "^0.7.1"
   },
   "scripts": {
-    "build": "./build.js",
+    "dev": "nimi-app dev --shell electron",
+    "dev:web": "vite --host 127.0.0.1 --port 4409 --strictPort",
+    "dev:renderer": "vite --host 127.0.0.1 --port 4409 --strictPort",
+    "dev:shell": "nimi-app dev",
+    "build": "vite build",
+    "build:web": "vite build --mode web",
+    "build:upstream": "node ./build.js",
     "check-compat": "tests/check-compat.sh",
     "inform7": "tools/package-inform7.sh",
     "link-local-emglken": "npm link ./src/upstream/emglken",
     "lint": "eslint src/common/**/* src/inform7/ src/iplayif.com/app/src/ src/tools/",
-    "start": "./build.js --serve",
+    "pack": "nimi-app pack",
+    "start": "vite --host 127.0.0.1 --port 4409 --strictPort",
     "svelte-check": "svelte-check",
-    "test": "./tests/runtests.sh"
+    "sync": "nimi-app sync",
+    "test": "vitest run",
+    "test:app": "vitest run",
+    "test:upstream": "./tests/runtests.sh"
   },
   "browserslist": [
     "> 0.2% and supports es6-module and not ios < 15",
@@ -70,5 +89,6 @@
   "browser": {
     "fs": false,
     "path": false
-  }
+  },
+  "private": true
 }
