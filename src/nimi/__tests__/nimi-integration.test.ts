@@ -547,10 +547,288 @@ describe('Optional Scene Illustrator (art) & Narrator Voice (voice)', () => {
     }
     expect(progressUpdates).toEqual([10, 100])
     expect(submitSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'image-generate', outputFormat: 'png' }),
+      expect.objectContaining({
+        type: 'image-generate',
+        size: '',
+        aspectRatio: '',
+        quality: '',
+        style: '',
+        outputFormat: 'png',
+      }),
       expect.objectContaining({ selection: { slotId: 'art' } }),
     )
     expect(readArtifactSpy).toHaveBeenCalledWith('art-1')
+  })
+
+  it('negotiates image.generate geometry for local Stable Diffusion and cloud capability profiles and folds style into prompt', async () => {
+    const fakePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const submitSpy = vi.fn(async () => ({
+      job: {
+        jobId: 'job-art-caps',
+        scenarioType: 'image-generate',
+        status: 'completed',
+        progressPercent: 100,
+        progressCurrentStep: 1,
+        progressTotalSteps: 1,
+        reasonCode: '',
+        reasonDetail: '',
+        artifacts: [
+          {
+            artifactRole: 'primary',
+            artifactId: 'art-caps',
+            mimeType: 'image/png',
+            bytes: fakePng,
+            sizeBytes: fakePng.byteLength,
+            sha256: 'abc',
+            durationMs: 0,
+            width: 1344,
+            height: 768,
+            sampleRateHz: 0,
+            channels: 0,
+          },
+        ],
+        traceId: 'trace-caps',
+        createdAt: null,
+        updatedAt: null,
+      } as NimiLocalAppScenarioJob,
+    }))
+
+    const aiConfigGet = vi
+      .fn()
+      // 1. Local SD with empty supportedAspectRatios & empty supportedSizes
+      .mockResolvedValueOnce({
+        config: null,
+        revision: 'rev-sd',
+        effectiveSelections: [
+          {
+            capabilityContract: 'image.generate',
+            state: 'ready',
+            reasons: [],
+            resource: {
+              oneofKind: 'local',
+              local: {
+                loadoutRef: 'sd-local',
+                label: 'Local SD',
+                capabilityContract: 'image.generate',
+                implementation: {
+                  implementationId: 'sdcpp',
+                  driverId: 'stablediffusion',
+                  driverDialect: 'sdcpp',
+                },
+                implementationSupportedFeatures: [],
+                configuredFeatures: [],
+                state: 'ready',
+                reasons: [],
+                capabilityProfile: {
+                  wireDialect: 'sdcpp',
+                  inputRoles: [],
+                  silentIgnoreFields: [],
+                  detail: {
+                    oneofKind: 'image',
+                    image: {
+                      supportedBackgrounds: [],
+                      supportedControlTypes: [],
+                      supportedOutputFormats: ['png'],
+                      supportedSizes: [],
+                      supportedAspectRatios: [],
+                      supportsNegativePrompt: true,
+                      supportsSeed: true,
+                      supportsStrength: false,
+                      supportedScales: [],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      })
+      // 2. Local SD with explicit pixel supportedSizes & supportsNegativePrompt: false
+      .mockResolvedValueOnce({
+        config: null,
+        revision: 'rev-sd-flux',
+        effectiveSelections: [
+          {
+            capabilityContract: 'image.generate',
+            state: 'ready',
+            reasons: [],
+            resource: {
+              oneofKind: 'local',
+              local: {
+                loadoutRef: 'sd-flux',
+                label: 'Local Flux',
+                capabilityContract: 'image.generate',
+                implementation: {
+                  implementationId: 'sdcpp',
+                  driverId: 'stablediffusion',
+                  driverDialect: 'sdcpp',
+                },
+                implementationSupportedFeatures: [],
+                configuredFeatures: [],
+                state: 'ready',
+                reasons: [],
+                capabilityProfile: {
+                  wireDialect: 'sdcpp',
+                  inputRoles: [],
+                  silentIgnoreFields: [],
+                  detail: {
+                    oneofKind: 'image',
+                    image: {
+                      supportedBackgrounds: [],
+                      supportedControlTypes: [],
+                      supportedOutputFormats: ['png'],
+                      supportedSizes: ['1024x1024', '1152x896', '1344x768'],
+                      supportedAspectRatios: [],
+                      supportsNegativePrompt: false,
+                      supportsSeed: true,
+                      supportsStrength: false,
+                      supportedScales: [],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      })
+      // 3. Cloud profile with supportedAspectRatios & scale-tier supportedSizes
+      .mockResolvedValueOnce({
+        config: null,
+        revision: 'rev-cloud',
+        effectiveSelections: [
+          {
+            capabilityContract: 'image.generate',
+            state: 'ready',
+            reasons: [],
+            resource: {
+              oneofKind: 'cloud',
+              cloud: {
+                connector: {
+                  connectorRef: 'c-1',
+                  label: 'Cloud',
+                  provider: 'google',
+                  state: 'ready',
+                  reasons: [],
+                },
+                target: {
+                  connectorRef: 'c-1',
+                  label: 'Cloud Image',
+                  capabilityContract: 'image.generate',
+                  target: {
+                    provider: 'google',
+                    modelId: 'cloud-image',
+                    wireDialect: 'gemini',
+                    targetSource: 'catalog',
+                  },
+                  supportedFeatures: [],
+                  state: 'ready',
+                  reasons: [],
+                  capabilityProfile: {
+                    wireDialect: 'gemini',
+                    inputRoles: [],
+                    silentIgnoreFields: [],
+                    detail: {
+                      oneofKind: 'image',
+                      image: {
+                        supportedBackgrounds: [],
+                        supportedControlTypes: [],
+                        supportedOutputFormats: ['png', 'jpeg'],
+                        supportedSizes: ['1K', '2K', '4K'],
+                        supportedAspectRatios: ['1:1', '16:9', '4:3', '3:4'],
+                        supportsNegativePrompt: false,
+                        supportsSeed: false,
+                        supportsStrength: false,
+                        supportedScales: [],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      })
+
+    setRequireRuntimeOverride(async () => ({
+      ok: true,
+      scope: {
+        viewKey: 'acct-1',
+        signal: new AbortController().signal,
+        client: {
+          aiConfig: { get: aiConfigGet },
+          ai: {
+            scenarioJobs: {
+              submit: submitSpy,
+              subscribe: vi.fn(),
+              cancel: vi.fn(async () => ({ job: {} })),
+              get: vi.fn(),
+            },
+            artifacts: { read: vi.fn() },
+          },
+        },
+      } as unknown as NimiAppScope,
+    }))
+
+    const sdWide = await generateSceneIllustration({
+      prompt: 'A weathered stone archway with a brass lantern',
+      aspectRatio: '16:9',
+      style: 'woodcut',
+    })
+    expect(sdWide.status).toBe('completed')
+    expect(aiConfigGet).toHaveBeenCalledWith({ slotId: 'art' })
+    expect(submitSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        prompt: 'A weathered stone archway with a brass lantern\nStyle: woodcut',
+        negativePrompt: 'text, watermark, signature, UI frame, caption, modern logos',
+        size: '1344x768',
+        aspectRatio: '',
+        quality: '',
+        style: '',
+        outputFormat: 'png',
+      }),
+      expect.objectContaining({ selection: { slotId: 'art' } }),
+    )
+
+    const sdSquare = await generateSceneIllustration({
+      prompt: 'A candlelit cellar doorway',
+      aspectRatio: '1:1',
+      style: 'watercolor',
+    })
+    expect(sdSquare.status).toBe('completed')
+    expect(submitSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        prompt: 'A candlelit cellar doorway\nStyle: watercolor',
+        negativePrompt: '',
+        size: '1024x1024',
+        aspectRatio: '',
+        quality: '',
+        style: '',
+        outputFormat: 'png',
+      }),
+      expect.objectContaining({ selection: { slotId: 'art' } }),
+    )
+
+    const cloudFourThree = await generateSceneIllustration({
+      prompt: 'A weathered stone archway with a brass lantern',
+      aspectRatio: '4:3',
+      style: 'painterly',
+    })
+    expect(cloudFourThree.status).toBe('completed')
+    expect(submitSpy).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        prompt: 'A weathered stone archway with a brass lantern\nStyle: painterly',
+        negativePrompt: '',
+        size: '',
+        aspectRatio: '4:3',
+        quality: '',
+        style: '',
+        outputFormat: 'png',
+      }),
+      expect.objectContaining({ selection: { slotId: 'art' } }),
+    )
   })
 
   it('submits speech-synthesize job on voice slot and plays returned audio bytes', async () => {
