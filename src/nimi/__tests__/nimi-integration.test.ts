@@ -99,8 +99,12 @@ function makeMockShell(options: {
   return Object.assign(target, {
     ready: true,
     scope,
-    snapshot: options.connected
+    snapshot: scope
       ? {
+          webView: null,
+          pendingRevocation: false,
+          view: { viewKey: scope.viewKey, scope },
+          revoked: false,
           identity: {
             status: 'signed-in',
             viewKey: options.viewKey ?? 'user-1:pc-1',
@@ -108,10 +112,15 @@ function makeMockShell(options: {
           },
           runtime: {
             status: 'connected',
+            scope,
             displayName: 'Home PC',
           },
         }
       : {
+          webView: null,
+          pendingRevocation: false,
+          view: null,
+          revoked: false,
           identity: { status: 'signed-out', viewKey: null, user: null },
           runtime: { status: 'disconnected', displayName: null },
         },
@@ -1293,7 +1302,7 @@ describe('Nimi PC storage sync, asset spilling, and strict guest/revocation isol
 })
 
 describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-account cleanup', () => {
-  it('prefers stable webView.viewKey over per-connection scope.viewKey across Hosted Web reconnects', async () => {
+  it('prefers stable view.viewKey over per-connection scope.viewKey across Hosted Web reconnects', async () => {
     const target = new EventTarget()
     const scope1 = {
       viewKey: 'acct-1:conn-1',
@@ -1310,6 +1319,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
       ready: true,
       scope: scope1,
       snapshot: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: 'signed-in',
           viewKey: 'acct-1:identity',
@@ -1320,8 +1331,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
           scope: scope1,
           displayName: 'Home PC',
         },
-        pendingRevocation: false,
-        webView: {
+        revoked: false,
+        view: {
           viewKey: 'acct-1:stable-view',
           scope: scope1,
         },
@@ -1349,7 +1360,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     await Promise.resolve()
     expect(onAccountConnected).toHaveBeenCalledWith('acct-1:stable-view')
 
-    // Transient disconnect retains stable webView.viewKey
+    // Transient disconnect retains stable view.viewKey
     ;(shell as unknown as { scope: NimiAppScope | null }).scope = null
     shell.dispatchEvent(
       new CustomEvent('nimi:scope-change', {
@@ -1359,9 +1370,9 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     expect(onTransientDisconnect).toHaveBeenCalledTimes(1)
     expect(onScopeCleared).not.toHaveBeenCalled()
 
-    // Reconnect with a brand-new per-connection scope.viewKey while webView.viewKey is unchanged
+    // Reconnect with a brand-new per-connection scope.viewKey while view.viewKey is unchanged
     ;(shell as unknown as { scope: NimiAppScope | null }).scope = scope2
-    ;(shell as unknown as { snapshot: { webView: { viewKey: string; scope: NimiAppScope } } }).snapshot.webView = {
+    ;(shell as unknown as { snapshot: { view: { viewKey: string; scope: NimiAppScope } } }).snapshot.view = {
       viewKey: 'acct-1:stable-view',
       scope: scope2,
     }
@@ -1419,10 +1430,12 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
 
     ;(shell as unknown as { scope: NimiAppScope | null }).scope = null
     ;(shell as unknown as { snapshot: Record<string, unknown> }).snapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected', reason: 'signed-out' },
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     }
     shell.dispatchEvent(
       new CustomEvent('nimi:state-change', {
@@ -1431,15 +1444,15 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     )
     expect(onScopeCleared).toHaveBeenLastCalledWith('signed-out')
 
-    // pendingRevocation=true always reports connected=false in readPassiveShellState
+    // revoked=true always reports connected=false in readPassiveShellState
     const pendingRevokedShell = makeMockShell({ connected: true, viewKey: 'acct-B:view' })
-    ;(pendingRevokedShell as unknown as { snapshot: { pendingRevocation: boolean } }).snapshot.pendingRevocation = true
+    ;(pendingRevokedShell as unknown as { snapshot: { revoked: boolean } }).snapshot.revoked = true
     expect(readPassiveShellState(pendingRevokedShell).connected).toBe(false)
 
     stop()
   })
 
-  it('keeps Desktop (webView: null) connect and transient disconnect consistent on same-tick nimi:state-change with identity-1 (zero false account-switched)', async () => {
+  it('keeps Desktop (scope-backed view) connect and transient disconnect consistent on same-tick nimi:state-change with identity-1 (zero false account-switched)', async () => {
     const scope1 = {
       viewKey: 'connection-1',
       signal: new AbortController().signal,
@@ -1450,6 +1463,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     const makeSnapshot = (
       runtime: NimiAppSessionSnapshot['runtime'],
     ): NimiAppSessionSnapshot => ({
+      webView: null,
+      pendingRevocation: false,
       identity: {
         status: 'signed-in',
         viewKey: 'identity-1',
@@ -1459,8 +1474,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
       runtime,
       busy: 'none',
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     })
 
     const target = new EventTarget()
@@ -1505,7 +1520,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     )
     expect(onScopeCleared).not.toHaveBeenCalled()
 
-    // Desktop transient disconnect: scope=null, webView=null, identity still signed-in (`identity-1`)
+    // Desktop transient disconnect: scope=null, view=null, identity still signed-in (`identity-1`)
     const cancelOp = vi.fn()
     registerActiveNimiOperation(cancelOp)
     shell.scope = null
@@ -1536,11 +1551,13 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
   it('never triggers false account-switched when attaching while signed-in before connect (identity-1 -> web-1-1 / connection-1)', async () => {
     const identitySignal = new AbortController().signal
 
-    // Case 1: Hosted Web attaches signed-in before webView/scope exist, then connects (`web-1-1`, `connection-1`) and reconnects (`connection-2`)
+    // Case 1: Hosted Web attaches signed-in before view/scope exist, then connects (`web-1-1`, `connection-1`) and reconnects (`connection-2`)
     const webShell = Object.assign(new EventTarget(), {
       ready: true,
       scope: null as NimiAppScope | null,
       snapshot: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: 'signed-in',
           viewKey: 'identity-1',
@@ -1550,8 +1567,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
         runtime: { status: 'connecting', stage: 'connecting', displayName: 'Home PC' },
         busy: 'none',
         issue: null,
-        pendingRevocation: false,
-        webView: null,
+        revoked: false,
+        view: null,
       } as NimiAppSessionSnapshot,
       getSlotState: vi.fn(() => null),
       openCenter: vi.fn(),
@@ -1593,7 +1610,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     webShell.snapshot = {
       ...webShell.snapshot,
       runtime: { status: 'connected', scope: webScope1, displayName: 'Home PC' },
-      webView: { viewKey: 'web-1-1', scope: webScope1 },
+      view: { viewKey: 'web-1-1', scope: webScope1 },
     }
     webShell.dispatchEvent(
       new CustomEvent('nimi:scope-change', {
@@ -1614,7 +1631,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     webShell.snapshot = {
       ...webShell.snapshot,
       runtime: { status: 'recovering', displayName: 'Home PC' },
-      webView: { viewKey: 'web-1-1', scope: null },
+      view: { viewKey: 'web-1-1', scope: null },
     }
     webShell.dispatchEvent(
       new CustomEvent('nimi:scope-change', {
@@ -1636,7 +1653,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     webShell.snapshot = {
       ...webShell.snapshot,
       runtime: { status: 'connected', scope: webScope2, displayName: 'Home PC' },
-      webView: { viewKey: 'web-1-1', scope: webScope2 },
+      view: { viewKey: 'web-1-1', scope: webScope2 },
     }
     webShell.dispatchEvent(
       new CustomEvent('nimi:scope-change', {
@@ -1651,11 +1668,13 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     expect(webCleared).not.toHaveBeenCalled()
     stopWeb()
 
-    // Case 2: Desktop (`webView: null`) attaches signed-in before scope exists, then connects (`connection-1`)
+    // Case 2: Desktop (scope-backed view) attaches signed-in before scope exists, then connects (`connection-1`)
     const desktopShell = Object.assign(new EventTarget(), {
       ready: true,
       scope: null as NimiAppScope | null,
       snapshot: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: 'signed-in',
           viewKey: 'identity-1',
@@ -1665,8 +1684,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
         runtime: { status: 'disconnected' },
         busy: 'none',
         issue: null,
-        pendingRevocation: false,
-        webView: null,
+        revoked: false,
+        view: null,
       } as NimiAppSessionSnapshot,
       getSlotState: vi.fn(() => null),
       openCenter: vi.fn(),
@@ -1698,7 +1717,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     desktopShell.snapshot = {
       ...desktopShell.snapshot,
       runtime: { status: 'connected', scope: desktopScope1, displayName: 'Desktop PC' },
-      webView: null,
+      view: { viewKey: desktopScope1.viewKey, scope: desktopScope1 },
     }
     desktopShell.dispatchEvent(
       new CustomEvent('nimi:scope-change', {
@@ -1726,6 +1745,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
       ready: true,
       scope: scope1 as NimiAppScope | null,
       snapshot: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: 'signed-in',
           viewKey: 'identity-1',
@@ -1735,8 +1756,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
         runtime: { status: 'connected', scope: scope1, displayName: 'Home PC' },
         busy: 'none',
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: 'web-1-1', scope: scope1 },
+        revoked: false,
+        view: { viewKey: 'web-1-1', scope: scope1 },
       } as NimiAppSessionSnapshot,
       getSlotState: vi.fn(() => null),
       openCenter: vi.fn(),
@@ -1755,15 +1776,17 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     await Promise.resolve()
     await Promise.resolve()
 
-    // Same-tick revocation: nimi:revoked + nimi:scope-change(revoked) + nimi:state-change(signed-out, pendingRevocation: true)
+    // Same-tick revocation: nimi:revoked + nimi:scope-change(revoked) + nimi:state-change(signed-out, revoked: true)
     shell.scope = null
     shell.snapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected' },
       busy: 'none',
       issue: null,
-      pendingRevocation: true,
-      webView: null,
+      revoked: true,
+      view: null,
     }
     expect(isSnapshotRevoked(shell.snapshot)).toBe(true)
 
@@ -1783,6 +1806,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
 
     // Revocation reason code snapshot and non-explicit signed-out (runtime.reason !== 'signed-out') MUST keep revoked=true
     const pausedSnapshot: NimiAppSessionSnapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected', reason: 'signed-out' },
       busy: 'none',
@@ -1791,8 +1816,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
         message: 'Source paused',
         reasonCode: 'RUNTIME_CLIENT_SOURCE_PAUSED',
       },
-      pendingRevocation: false,
-      webView: null,
+      revoked: true,
+      view: null,
     }
     expect(isSnapshotRevoked(pausedSnapshot)).toBe(true)
     shell.snapshot = pausedSnapshot
@@ -1800,12 +1825,14 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     expect(onScopeCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked'])
 
     const nonExplicitSignedOut: NimiAppSessionSnapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected' },
       busy: 'none',
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     }
     shell.snapshot = nonExplicitSignedOut
     shell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: nonExplicitSignedOut } }))
@@ -1813,12 +1840,14 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
 
     // Verify revoked remained latched: a subsequent explicit signed-out clears revoked and fires 'signed-out' ONCE
     const explicitSignedOut: NimiAppSessionSnapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected', reason: 'signed-out' },
       busy: 'sign-out',
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     }
     shell.snapshot = explicitSignedOut
     shell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: explicitSignedOut } }))
@@ -1831,6 +1860,7 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
 
     // readPassiveShellState reports connected=false when snapshot carries a revocation issue code
     const pausedConnectedShell = makeMockShell({ connected: true, viewKey: 'web-1-1' })
+    Object.assign(pausedConnectedShell.snapshot, { revoked: true })
     ;(pausedConnectedShell as unknown as { snapshot: Record<string, unknown> }).snapshot.issue = {
       area: 'runtime',
       message: 'Not admitted',
@@ -1855,6 +1885,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
           ready: true,
           scope: scope1 as NimiAppScope | null,
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: {
               status: 'signed-in',
               viewKey: 'identity-1',
@@ -1864,8 +1896,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
             runtime: { status: 'connected', scope: scope1, displayName: 'Home PC' },
             busy: 'none',
             issue: null,
-            pendingRevocation: false,
-            webView: { viewKey: 'web-1-1', scope: scope1 },
+            revoked: false,
+            view: { viewKey: 'web-1-1', scope: scope1 },
           } as NimiAppSessionSnapshot,
           getSlotState: vi.fn(() => null),
           openCenter: vi.fn(),
@@ -1892,6 +1924,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
 
     manualCtx.shell.scope = null
     manualCtx.shell.snapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: {
         status: 'signed-in',
         viewKey: 'identity-1',
@@ -1901,8 +1935,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
       runtime: { status: 'disconnected', reason: 'manual-disconnect', displayName: 'Home PC' },
       busy: 'none',
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     }
     manualCtx.shell.dispatchEvent(
       new CustomEvent('nimi:scope-change', {
@@ -1926,12 +1960,14 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     const cancelManualOp = vi.fn()
     registerActiveNimiOperation(cancelManualOp)
     manualCtx.shell.snapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected', reason: 'signed-out' },
       busy: 'sign-out',
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     }
     manualCtx.shell.dispatchEvent(
       new CustomEvent('nimi:state-change', {
@@ -1971,6 +2007,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
 
     revokedCtx.shell.scope = null
     revokedCtx.shell.snapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected' },
       busy: 'none',
@@ -1979,8 +2017,8 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
         message: 'App access revoked',
         reasonCode: 'RUNTIME_CLIENT_NOT_ADMITTED',
       },
-      pendingRevocation: true,
-      webView: null,
+      revoked: true,
+      view: null,
     }
     revokedCtx.shell.dispatchEvent(
       new CustomEvent('nimi:revoked', { detail: { reasonCode: 'RUNTIME_CLIENT_NOT_ADMITTED' } }),
@@ -2001,12 +2039,14 @@ describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-ac
     const cancelRevokedOp = vi.fn()
     registerActiveNimiOperation(cancelRevokedOp)
     revokedCtx.shell.snapshot = {
+      webView: null,
+      pendingRevocation: false,
       identity: { status: 'signed-out' },
       runtime: { status: 'disconnected', reason: 'signed-out' },
       busy: 'none',
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: null,
     }
     revokedCtx.shell.dispatchEvent(
       new CustomEvent('nimi:state-change', {

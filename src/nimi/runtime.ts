@@ -67,24 +67,8 @@ export function getActiveNimiOperationCount(): number {
   return activeCancelHandlers.size
 }
 
-const NIMI_REVOCATION_REASON_CODES = new Set([
-  'RUNTIME_CLIENT_SOURCE_PAUSED',
-  'RUNTIME_CLIENT_NOT_ADMITTED',
-  'SOURCE_NOT_ALLOWED',
-  'RUNTIME_CLIENT_CONTEXT_INVALID',
-  'PRIMARY_RUNTIME_BINDING_CHANGED',
-  'RUNTIME_CLIENT_SOURCE_CHANGED',
-])
-
 export function isSnapshotRevoked(snapshot: NimiAppSessionSnapshot | null | undefined): boolean {
-  if (!snapshot) {
-    return false
-  }
-  if (snapshot.pendingRevocation) {
-    return true
-  }
-  const reasonCode = snapshot.issue?.reasonCode
-  return typeof reasonCode === 'string' && NIMI_REVOCATION_REASON_CODES.has(reasonCode)
+  return snapshot?.revoked === true
 }
 
 function isExplicitSignedOutSnapshot(snapshot: NimiAppSessionSnapshot | null | undefined): boolean {
@@ -99,9 +83,9 @@ function isExplicitSignedOutSnapshot(snapshot: NimiAppSessionSnapshot | null | u
 
 /**
  * Resolves the stable scope/view key for `<nimi-shell>`, strictly following
- * `detail.viewKey ?? snapshot?.webView?.viewKey ?? scope?.viewKey ?? null`.
+ * `detail.viewKey ?? snapshot?.view?.viewKey ?? scope?.viewKey ?? null`.
  *
- * Prefers the persistent `webView.viewKey` (`web-*`) over per-connection
+ * Prefers the persistent `view.viewKey` (`web-*`) over per-connection
  * `scope.viewKey` (`connection-*`) so transient Web reconnects with a fresh
  * connection scope do not trigger false account-switch wipes. NEVER falls back
  * to `snapshot.identity.viewKey` (`identity-*`), which belongs to a separate
@@ -125,8 +109,8 @@ export function resolveShellViewKey(
   }
   const snapshot = detail && 'snapshot' in detail ? detail.snapshot ?? null : shell?.snapshot ?? null
   const webViewKey =
-    typeof snapshot?.webView?.viewKey === 'string' && snapshot.webView.viewKey.trim()
-      ? snapshot.webView.viewKey
+    typeof snapshot?.view?.viewKey === 'string' && snapshot.view.viewKey.trim()
+      ? snapshot.view.viewKey
       : null
   if (webViewKey) {
     return webViewKey
@@ -137,7 +121,7 @@ export function resolveShellViewKey(
       : snapshot
         ? snapshot.runtime?.status === 'connected'
           ? snapshot.runtime.scope ?? shell?.scope ?? null
-          : snapshot.webView?.scope ?? null
+          : snapshot.view?.scope ?? null
         : shell?.scope ?? null
   const scopeViewKey = typeof scope?.viewKey === 'string' && scope.viewKey.trim() ? scope.viewKey : null
   if (scopeViewKey) {
