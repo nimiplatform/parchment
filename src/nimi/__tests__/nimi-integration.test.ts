@@ -1,6 +1,10 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   NimiAppScope,
+  NimiAppSessionSnapshot,
   NimiRequireRuntimeBlockedResult,
   NimiRequireRuntimeOptions,
   NimiRequireRuntimeResult,
@@ -12,6 +16,12 @@ import type {
   NimiLocalAppScenarioJobEvent,
   NimiLocalAppTextTurnEvent,
 } from '@nimiplatform/sdk/app'
+import { ProviderBasedBrowserDialog } from '../../upstream/asyncglk/src/dialog/browser/browser.js'
+import {
+  attachBundledStoryButton,
+  BUNDLED_ADVENTURE_STORY,
+  loadBundledStory,
+} from '../bundled-story.js'
 import {
   buildCompanionMessages,
   extractSuggestedCommands,
@@ -40,10 +50,12 @@ import {
   attachNimiShellKeyboardIsolation,
   getActiveNimiOperationCount,
   isNimiSlotReady,
+  isSnapshotRevoked,
   isTransientScopeDisconnect,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   readPassiveShellState,
   registerActiveNimiOperation,
+  resolveShellViewKey,
   setRequireRuntimeOverride,
   startPassiveNimiShellObserver,
 } from '../runtime.js'
@@ -1277,5 +1289,1020 @@ describe('Nimi PC storage sync, asset spilling, and strict guest/revocation isol
     expect(loadGuestJournalEntries()).toEqual(sampleJournal)
 
     unmountNimiCompanion()
+  })
+})
+
+describe('0.27 shell viewKey precedence, revocation sign-out reset, and cross-account cleanup', () => {
+  it('prefers stable webView.viewKey over per-connection scope.viewKey across Hosted Web reconnects', async () => {
+    const target = new EventTarget()
+    const scope1 = {
+      viewKey: 'acct-1:conn-1',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    const scope2 = {
+      viewKey: 'acct-1:conn-2',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+
+    const shell = Object.assign(target, {
+      ready: true,
+      scope: scope1,
+      snapshot: {
+        identity: {
+          status: 'signed-in',
+          viewKey: 'acct-1:identity',
+          user: { displayName: 'Ada' },
+        },
+        runtime: {
+          status: 'connected',
+          scope: scope1,
+          displayName: 'Home PC',
+        },
+        pendingRevocation: false,
+        webView: {
+          viewKey: 'acct-1:stable-view',
+          scope: scope1,
+        },
+      },
+      getSlotState: vi.fn(() => null),
+      openCenter: vi.fn(),
+    }) as unknown as NimiShellElement & EventTarget
+
+    expect(resolveShellViewKey(shell)).toBe('acct-1:stable-view')
+    expect(readPassiveShellState(shell).viewKey).toBe('acct-1:stable-view')
+    expect(readPassiveShellState(shell).connected).toBe(true)
+
+    const onScopeCleared = vi.fn()
+    const onTransientDisconnect = vi.fn()
+    const onAccountConnected = vi.fn()
+    const stop = startPassiveNimiShellObserver({
+      resolveShell: async () => shell,
+      onStateChange: vi.fn(),
+      onScopeCleared,
+      onTransientDisconnect,
+      onAccountConnected,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onAccountConnected).toHaveBeenCalledWith('acct-1:stable-view')
+
+    // Transient disconnect retains stable webView.viewKey
+    ;(shell as unknown as { scope: NimiAppScope | null }).scope = null
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: 'acct-1:stable-view', retained: true, reason: 'transient-disconnect' },
+      }),
+    )
+    expect(onTransientDisconnect).toHaveBeenCalledTimes(1)
+    expect(onScopeCleared).not.toHaveBeenCalled()
+
+    // Reconnect with a brand-new per-connection scope.viewKey while webView.viewKey is unchanged
+    ;(shell as unknown as { scope: NimiAppScope | null }).scope = scope2
+    ;(shell as unknown as { snapshot: { webView: { viewKey: string; scope: NimiAppScope } } }).snapshot.webView = {
+      viewKey: 'acct-1:stable-view',
+      scope: scope2,
+    }
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: scope2, retained: false, reason: 'connected' },
+      }),
+    )
+
+    // Must NOT treat same-account Web reconnect as an account switch!
+    expect(onScopeCleared).not.toHaveBeenCalled()
+    expect(onAccountConnected).toHaveBeenLastCalledWith('acct-1:stable-view')
+    stop()
+  })
+
+  it('clears revocation state on explicit signed-out and cleans up private caches on cross-account viewKey switch', async () => {
+    expect(isTransientScopeDisconnect({ retained: false, reason: 'transient-disconnect' })).toBe(false)
+    expect(isTransientScopeDisconnect({ retained: false, reason: 'session-changed' })).toBe(false)
+
+    const shell = makeMockShell({ connected: true, viewKey: 'acct-A:view' })
+    const onScopeCleared = vi.fn()
+    const onAccountConnected = vi.fn()
+
+    const stop = startPassiveNimiShellObserver({
+      resolveShell: async () => shell,
+      onStateChange: vi.fn(),
+      onScopeCleared,
+      onAccountConnected,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onAccountConnected).toHaveBeenCalledWith('acct-A:view')
+
+    // 1. Cross-account switch from acct-A -> acct-B clears acct-A private state first
+    const cancelOp = vi.fn()
+    registerActiveNimiOperation(cancelOp)
+    const scopeB = {
+      viewKey: 'acct-B:conn-1',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: scopeB, viewKey: 'acct-B:view', retained: false, reason: 'connected' },
+      }),
+    )
+    expect(cancelOp).toHaveBeenCalledTimes(1)
+    expect(onScopeCleared).toHaveBeenCalledWith('account-switched')
+    expect(onAccountConnected).toHaveBeenLastCalledWith('acct-B:view')
+
+    // 2. Revocation marks session revoked & clears caches; explicit signed-out clears revocation cleanly
+    shell.dispatchEvent(new CustomEvent('nimi:revoked'))
+    expect(onScopeCleared).toHaveBeenCalledWith('revoked')
+
+    ;(shell as unknown as { scope: NimiAppScope | null }).scope = null
+    ;(shell as unknown as { snapshot: Record<string, unknown> }).snapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      pendingRevocation: false,
+      webView: null,
+    }
+    shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: shell.snapshot },
+      }),
+    )
+    expect(onScopeCleared).toHaveBeenLastCalledWith('signed-out')
+
+    // pendingRevocation=true always reports connected=false in readPassiveShellState
+    const pendingRevokedShell = makeMockShell({ connected: true, viewKey: 'acct-B:view' })
+    ;(pendingRevokedShell as unknown as { snapshot: { pendingRevocation: boolean } }).snapshot.pendingRevocation = true
+    expect(readPassiveShellState(pendingRevokedShell).connected).toBe(false)
+
+    stop()
+  })
+
+  it('keeps Desktop (webView: null) connect and transient disconnect consistent on same-tick nimi:state-change with identity-1 (zero false account-switched)', async () => {
+    const scope1 = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    const identitySignal = new AbortController().signal
+
+    const makeSnapshot = (
+      runtime: NimiAppSessionSnapshot['runtime'],
+    ): NimiAppSessionSnapshot => ({
+      identity: {
+        status: 'signed-in',
+        viewKey: 'identity-1',
+        user: { displayName: 'Ada' },
+        signal: identitySignal,
+      },
+      runtime,
+      busy: 'none',
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    })
+
+    const target = new EventTarget()
+    const shell = Object.assign(target, {
+      ready: true,
+      scope: scope1 as NimiAppScope | null,
+      snapshot: makeSnapshot({
+        status: 'connected',
+        scope: scope1,
+        displayName: 'Desktop PC',
+      }),
+      getSlotState: vi.fn(() => null),
+      openCenter: vi.fn(),
+    }) as unknown as NimiShellElement & EventTarget & {
+      scope: NimiAppScope | null
+      snapshot: NimiAppSessionSnapshot
+    }
+
+    expect(resolveShellViewKey(shell)).toBe('connection-1')
+
+    const onScopeCleared = vi.fn()
+    const onTransientDisconnect = vi.fn()
+    const onAccountConnected = vi.fn()
+    const stop = startPassiveNimiShellObserver({
+      resolveShell: async () => shell,
+      onStateChange: vi.fn(),
+      onScopeCleared,
+      onTransientDisconnect,
+      onAccountConnected,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onAccountConnected).toHaveBeenCalledWith('connection-1')
+    expect(onScopeCleared).not.toHaveBeenCalled()
+
+    // Same-tick state-change after connect stays consistent on Desktop
+    shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: shell.snapshot },
+      }),
+    )
+    expect(onScopeCleared).not.toHaveBeenCalled()
+
+    // Desktop transient disconnect: scope=null, webView=null, identity still signed-in (`identity-1`)
+    const cancelOp = vi.fn()
+    registerActiveNimiOperation(cancelOp)
+    shell.scope = null
+    shell.snapshot = makeSnapshot({
+      status: 'disconnected',
+      displayName: 'Desktop PC',
+    })
+    expect(resolveShellViewKey(shell)).toBeNull()
+    expect(resolveShellViewKey(shell, { snapshot: shell.snapshot })).toBeNull()
+
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: null, retained: true, reason: 'transient-disconnect' },
+      }),
+    )
+    shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: shell.snapshot },
+      }),
+    )
+
+    expect(cancelOp).toHaveBeenCalledTimes(1)
+    expect(onTransientDisconnect).toHaveBeenCalledTimes(1)
+    expect(onScopeCleared).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it('never triggers false account-switched when attaching while signed-in before connect (identity-1 -> web-1-1 / connection-1)', async () => {
+    const identitySignal = new AbortController().signal
+
+    // Case 1: Hosted Web attaches signed-in before webView/scope exist, then connects (`web-1-1`, `connection-1`) and reconnects (`connection-2`)
+    const webShell = Object.assign(new EventTarget(), {
+      ready: true,
+      scope: null as NimiAppScope | null,
+      snapshot: {
+        identity: {
+          status: 'signed-in',
+          viewKey: 'identity-1',
+          user: { displayName: 'Ada' },
+          signal: identitySignal,
+        },
+        runtime: { status: 'connecting', stage: 'connecting', displayName: 'Home PC' },
+        busy: 'none',
+        issue: null,
+        pendingRevocation: false,
+        webView: null,
+      } as NimiAppSessionSnapshot,
+      getSlotState: vi.fn(() => null),
+      openCenter: vi.fn(),
+    }) as unknown as NimiShellElement & EventTarget & {
+      scope: NimiAppScope | null
+      snapshot: NimiAppSessionSnapshot
+    }
+
+    expect(resolveShellViewKey(webShell)).toBeNull()
+
+    const webCleared = vi.fn()
+    const webConnected = vi.fn()
+    const stopWeb = startPassiveNimiShellObserver({
+      resolveShell: async () => webShell,
+      onStateChange: vi.fn(),
+      onScopeCleared: webCleared,
+      onAccountConnected: webConnected,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(webConnected).not.toHaveBeenCalled()
+    expect(webCleared).not.toHaveBeenCalled()
+
+    // Intermediate state-change while still connecting
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: webShell.snapshot },
+      }),
+    )
+    expect(webCleared).not.toHaveBeenCalled()
+
+    const webScope1 = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    webShell.scope = webScope1
+    webShell.snapshot = {
+      ...webShell.snapshot,
+      runtime: { status: 'connected', scope: webScope1, displayName: 'Home PC' },
+      webView: { viewKey: 'web-1-1', scope: webScope1 },
+    }
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: webScope1, viewKey: 'web-1-1', retained: false, reason: 'connected' },
+      }),
+    )
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: webShell.snapshot },
+      }),
+    )
+
+    expect(webCleared).not.toHaveBeenCalled()
+    expect(webConnected).toHaveBeenCalledWith('web-1-1')
+
+    // Reconnect under same web-1-1 with a new connection-2 scope
+    webShell.scope = null
+    webShell.snapshot = {
+      ...webShell.snapshot,
+      runtime: { status: 'recovering', displayName: 'Home PC' },
+      webView: { viewKey: 'web-1-1', scope: null },
+    }
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: 'web-1-1', retained: true, reason: 'transient-disconnect' },
+      }),
+    )
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: webShell.snapshot },
+      }),
+    )
+
+    const webScope2 = {
+      viewKey: 'connection-2',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    webShell.scope = webScope2
+    webShell.snapshot = {
+      ...webShell.snapshot,
+      runtime: { status: 'connected', scope: webScope2, displayName: 'Home PC' },
+      webView: { viewKey: 'web-1-1', scope: webScope2 },
+    }
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: webScope2, viewKey: 'web-1-1', retained: false, reason: 'connected' },
+      }),
+    )
+    webShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: webShell.snapshot },
+      }),
+    )
+    expect(webCleared).not.toHaveBeenCalled()
+    stopWeb()
+
+    // Case 2: Desktop (`webView: null`) attaches signed-in before scope exists, then connects (`connection-1`)
+    const desktopShell = Object.assign(new EventTarget(), {
+      ready: true,
+      scope: null as NimiAppScope | null,
+      snapshot: {
+        identity: {
+          status: 'signed-in',
+          viewKey: 'identity-1',
+          user: { displayName: 'Ada' },
+          signal: identitySignal,
+        },
+        runtime: { status: 'disconnected' },
+        busy: 'none',
+        issue: null,
+        pendingRevocation: false,
+        webView: null,
+      } as NimiAppSessionSnapshot,
+      getSlotState: vi.fn(() => null),
+      openCenter: vi.fn(),
+    }) as unknown as NimiShellElement & EventTarget & {
+      scope: NimiAppScope | null
+      snapshot: NimiAppSessionSnapshot
+    }
+
+    expect(resolveShellViewKey(desktopShell)).toBeNull()
+
+    const desktopCleared = vi.fn()
+    const desktopConnected = vi.fn()
+    const stopDesktop = startPassiveNimiShellObserver({
+      resolveShell: async () => desktopShell,
+      onStateChange: vi.fn(),
+      onScopeCleared: desktopCleared,
+      onAccountConnected: desktopConnected,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const desktopScope1 = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    desktopShell.scope = desktopScope1
+    desktopShell.snapshot = {
+      ...desktopShell.snapshot,
+      runtime: { status: 'connected', scope: desktopScope1, displayName: 'Desktop PC' },
+      webView: null,
+    }
+    desktopShell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: desktopScope1, viewKey: 'connection-1', retained: false, reason: 'connected' },
+      }),
+    )
+    desktopShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: desktopShell.snapshot },
+      }),
+    )
+
+    expect(desktopCleared).not.toHaveBeenCalled()
+    expect(desktopConnected).toHaveBeenCalledWith('connection-1')
+    stopDesktop()
+  })
+
+  it('preserves revoked latch across same-tick revocation events and ignores non-explicit signed-out snapshots', async () => {
+    const scope1 = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      client: {},
+    } as unknown as NimiAppScope
+    const shell = Object.assign(new EventTarget(), {
+      ready: true,
+      scope: scope1 as NimiAppScope | null,
+      snapshot: {
+        identity: {
+          status: 'signed-in',
+          viewKey: 'identity-1',
+          user: { displayName: 'Ada' },
+          signal: new AbortController().signal,
+        },
+        runtime: { status: 'connected', scope: scope1, displayName: 'Home PC' },
+        busy: 'none',
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: 'web-1-1', scope: scope1 },
+      } as NimiAppSessionSnapshot,
+      getSlotState: vi.fn(() => null),
+      openCenter: vi.fn(),
+    }) as unknown as NimiShellElement & EventTarget & {
+      scope: NimiAppScope | null
+      snapshot: NimiAppSessionSnapshot
+    }
+
+    const onScopeCleared = vi.fn()
+    const stop = startPassiveNimiShellObserver({
+      resolveShell: async () => shell,
+      onStateChange: vi.fn(),
+      onScopeCleared,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Same-tick revocation: nimi:revoked + nimi:scope-change(revoked) + nimi:state-change(signed-out, pendingRevocation: true)
+    shell.scope = null
+    shell.snapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected' },
+      busy: 'none',
+      issue: null,
+      pendingRevocation: true,
+      webView: null,
+    }
+    expect(isSnapshotRevoked(shell.snapshot)).toBe(true)
+
+    shell.dispatchEvent(new CustomEvent('nimi:revoked', { detail: { reasonCode: undefined } }))
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: null, retained: false, reason: 'revoked' },
+      }),
+    )
+    shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: shell.snapshot },
+      }),
+    )
+
+    expect(onScopeCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked'])
+
+    // Revocation reason code snapshot and non-explicit signed-out (runtime.reason !== 'signed-out') MUST keep revoked=true
+    const pausedSnapshot: NimiAppSessionSnapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      busy: 'none',
+      issue: {
+        area: 'runtime',
+        message: 'Source paused',
+        reasonCode: 'RUNTIME_CLIENT_SOURCE_PAUSED',
+      },
+      pendingRevocation: false,
+      webView: null,
+    }
+    expect(isSnapshotRevoked(pausedSnapshot)).toBe(true)
+    shell.snapshot = pausedSnapshot
+    shell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: pausedSnapshot } }))
+    expect(onScopeCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked'])
+
+    const nonExplicitSignedOut: NimiAppSessionSnapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected' },
+      busy: 'none',
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    }
+    shell.snapshot = nonExplicitSignedOut
+    shell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: nonExplicitSignedOut } }))
+    expect(onScopeCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked'])
+
+    // Verify revoked remained latched: a subsequent explicit signed-out clears revoked and fires 'signed-out' ONCE
+    const explicitSignedOut: NimiAppSessionSnapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      busy: 'sign-out',
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    }
+    shell.snapshot = explicitSignedOut
+    shell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: explicitSignedOut } }))
+    expect(onScopeCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked', 'signed-out'])
+
+    // Follow-up state-change (`busy: 'none'`) must NOT fire duplicate 'signed-out' because revoked is now cleared
+    shell.snapshot = { ...explicitSignedOut, busy: 'none' }
+    shell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: shell.snapshot } }))
+    expect(onScopeCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked', 'signed-out'])
+
+    // readPassiveShellState reports connected=false when snapshot carries a revocation issue code
+    const pausedConnectedShell = makeMockShell({ connected: true, viewKey: 'web-1-1' })
+    ;(pausedConnectedShell as unknown as { snapshot: Record<string, unknown> }).snapshot.issue = {
+      area: 'runtime',
+      message: 'Not admitted',
+      reasonCode: 'RUNTIME_CLIENT_NOT_ADMITTED',
+    }
+    expect(readPassiveShellState(pausedConnectedShell).connected).toBe(false)
+
+    stop()
+  })
+
+  it('handles nimi:state-change-only explicit signed-out after manual-disconnect AND after revoked even when previousViewKey is null', async () => {
+    const makeConnectedShell = () => {
+      const scope1 = {
+        viewKey: 'connection-1',
+        signal: new AbortController().signal,
+        client: {},
+      } as unknown as NimiAppScope
+      const identitySignal = new AbortController().signal
+      return {
+        identitySignal,
+        shell: Object.assign(new EventTarget(), {
+          ready: true,
+          scope: scope1 as NimiAppScope | null,
+          snapshot: {
+            identity: {
+              status: 'signed-in',
+              viewKey: 'identity-1',
+              user: { displayName: 'Ada' },
+              signal: identitySignal,
+            },
+            runtime: { status: 'connected', scope: scope1, displayName: 'Home PC' },
+            busy: 'none',
+            issue: null,
+            pendingRevocation: false,
+            webView: { viewKey: 'web-1-1', scope: scope1 },
+          } as NimiAppSessionSnapshot,
+          getSlotState: vi.fn(() => null),
+          openCenter: vi.fn(),
+        }) as unknown as NimiShellElement & EventTarget & {
+          scope: NimiAppScope | null
+          snapshot: NimiAppSessionSnapshot
+        },
+      }
+    }
+
+    // 1. manual-disconnect (clears previousViewKey to null) -> nimi:state-change-only explicit signed-out
+    const manualCtx = makeConnectedShell()
+    const manualCleared = vi.fn()
+    const manualTransient = vi.fn()
+    const stopManual = startPassiveNimiShellObserver({
+      resolveShell: async () => manualCtx.shell,
+      onStateChange: vi.fn(),
+      onScopeCleared: manualCleared,
+      onTransientDisconnect: manualTransient,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    manualCtx.shell.scope = null
+    manualCtx.shell.snapshot = {
+      identity: {
+        status: 'signed-in',
+        viewKey: 'identity-1',
+        user: { displayName: 'Ada' },
+        signal: manualCtx.identitySignal,
+      },
+      runtime: { status: 'disconnected', reason: 'manual-disconnect', displayName: 'Home PC' },
+      busy: 'none',
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    }
+    manualCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: null, retained: false, reason: 'manual-disconnect' },
+      }),
+    )
+    manualCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:disconnected', {
+        detail: { manual: true, retained: false },
+      }),
+    )
+    manualCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: manualCtx.shell.snapshot },
+      }),
+    )
+    expect(manualTransient).not.toHaveBeenCalled()
+    expect(manualCleared.mock.calls.map(([reason]) => reason)).toEqual(['manual-disconnect'])
+
+    // Now user clicks Sign Out while disconnected: scope & viewKey stay null, so ONLY nimi:state-change fires
+    const cancelManualOp = vi.fn()
+    registerActiveNimiOperation(cancelManualOp)
+    manualCtx.shell.snapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      busy: 'sign-out',
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    }
+    manualCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: manualCtx.shell.snapshot },
+      }),
+    )
+    expect(cancelManualOp).toHaveBeenCalledTimes(1)
+    expect(manualCleared.mock.calls.map(([reason]) => reason)).toEqual([
+      'manual-disconnect',
+      'signed-out',
+    ])
+
+    // Subsequent busy='none' tick does not duplicate 'signed-out'
+    manualCtx.shell.snapshot = { ...manualCtx.shell.snapshot, busy: 'none' }
+    manualCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: manualCtx.shell.snapshot },
+      }),
+    )
+    expect(manualCleared.mock.calls.map(([reason]) => reason)).toEqual([
+      'manual-disconnect',
+      'signed-out',
+    ])
+    stopManual()
+
+    // 2. revoked (clears previousViewKey to null) -> nimi:state-change-only explicit signed-out
+    const revokedCtx = makeConnectedShell()
+    const revokedCleared = vi.fn()
+    const stopRevoked = startPassiveNimiShellObserver({
+      resolveShell: async () => revokedCtx.shell,
+      onStateChange: vi.fn(),
+      onScopeCleared: revokedCleared,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+
+    revokedCtx.shell.scope = null
+    revokedCtx.shell.snapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected' },
+      busy: 'none',
+      issue: {
+        area: 'runtime',
+        message: 'App access revoked',
+        reasonCode: 'RUNTIME_CLIENT_NOT_ADMITTED',
+      },
+      pendingRevocation: true,
+      webView: null,
+    }
+    revokedCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:revoked', { detail: { reasonCode: 'RUNTIME_CLIENT_NOT_ADMITTED' } }),
+    )
+    revokedCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, viewKey: null, retained: false, reason: 'revoked' },
+      }),
+    )
+    revokedCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: revokedCtx.shell.snapshot },
+      }),
+    )
+    expect(revokedCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked'])
+
+    // Explicit sign-out completes via nimi:state-change only
+    const cancelRevokedOp = vi.fn()
+    registerActiveNimiOperation(cancelRevokedOp)
+    revokedCtx.shell.snapshot = {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected', reason: 'signed-out' },
+      busy: 'none',
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    }
+    revokedCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: revokedCtx.shell.snapshot },
+      }),
+    )
+    expect(cancelRevokedOp).toHaveBeenCalledTimes(1)
+    expect(revokedCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked', 'signed-out'])
+
+    // Follow-up state-change confirms revoked latch was cleared
+    revokedCtx.shell.dispatchEvent(
+      new CustomEvent('nimi:state-change', {
+        detail: { snapshot: revokedCtx.shell.snapshot },
+      }),
+    )
+    expect(revokedCleared.mock.calls.map(([reason]) => reason)).toEqual(['revoked', 'signed-out'])
+    stopRevoked()
+  })
+})
+
+describe('Bundled free story & guest save/restore round-trip without login wall', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
+  const bundledStoryPath = path.join(repoRoot, 'src', 'upstream', 'asyncglk', 'tests', 'advent.z5')
+
+  it('loads the bundled Colossal Cave Adventure (.z5) story in guest mode without calling requireNimiRuntime', async () => {
+    const requireSpy = vi.fn()
+    setRequireRuntimeOverride(requireSpy)
+
+    const realBytes = new Uint8Array(readFileSync(bundledStoryPath))
+    // Z-Machine version 5 header check
+    expect(realBytes[0]).toBe(5)
+    expect(realBytes.byteLength).toBeGreaterThan(100_000)
+
+    const loadedFiles: File[] = []
+    const fakeParchment = {
+      story: { title: '' as string | undefined },
+      async load_uploaded_file(file: File) {
+        expect(this).toBe(fakeParchment)
+        loadedFiles.push(file)
+        this.story = { title: file.name }
+      },
+    }
+    ;(window as unknown as { parchment?: typeof fakeParchment }).parchment = fakeParchment
+
+    const fetchStub = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => realBytes.buffer.slice(realBytes.byteOffset, realBytes.byteOffset + realBytes.byteLength),
+    })) as unknown as typeof fetch
+
+    await loadBundledStory(BUNDLED_ADVENTURE_STORY, { fetchImpl: fetchStub })
+
+    expect(requireSpy).not.toHaveBeenCalled()
+    expect(loadedFiles).toHaveLength(1)
+    expect(loadedFiles[0].name).toBe('advent.z5')
+    expect(loadedFiles[0].size).toBe(realBytes.byteLength)
+    expect(fakeParchment.story?.title).toBe('Colossal Cave Adventure')
+
+    // Landing button wires up cleanly without login wall
+    document.body.innerHTML = `
+      <div id="bundled-story-section">
+        <button id="play-bundled-story-button" type="button">Play Colossal Cave Adventure</button>
+        <p id="play-bundled-story-error"></p>
+      </div>
+    `
+    attachBundledStoryButton()
+    expect(document.querySelector<HTMLButtonElement>('#play-bundled-story-button')?.dataset.bound).toBe('1')
+    delete (window as unknown as { parchment?: typeof fakeParchment }).parchment
+  })
+
+  it('saves and restores story progress via ProviderBasedBrowserDialog in localStorage cleanly in guest mode', async () => {
+    const requireSpy = vi.fn()
+    setRequireRuntimeOverride(requireSpy)
+
+    const storyBytes = new Uint8Array(readFileSync(bundledStoryPath))
+    const dialog1 = new ProviderBasedBrowserDialog()
+    await dialog1.init({} as never)
+    const uploadedPath = await dialog1.upload('advent.z5', storyBytes)
+    expect(uploadedPath).toBe('/upload/advent.z5')
+    expect(dialog1.get_dirs().working).toBe('/usr/advent')
+
+    const saveBytes = new Uint8Array([0x46, 0x4f, 0x52, 0x4d, 0x00, 0x00, 0x00, 0x10, 0x49, 0x46, 0x5a, 0x53])
+    const savePath = '/usr/advent/lantern-checkpoint.glksave'
+    await dialog1.write({ [savePath]: saveBytes })
+    expect(await dialog1.exists(savePath)).toBe(true)
+
+    // Collect local saves and simulate a fresh browser session reload reading them back
+    const collected = collectLocalParchmentSaves()
+    expect(collected).toHaveLength(1)
+    expect(collected[0].path).toBe(savePath)
+
+    const dialog2 = new ProviderBasedBrowserDialog()
+    await dialog2.init({} as never)
+    const restored = await dialog2.read(savePath)
+    expect(restored).not.toBeNull()
+    expect(Array.from(restored!)).toEqual(Array.from(saveBytes))
+    expect(requireSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('Canceling AI voice reading or AI generation preserves story turn and save state', () => {
+  it('never dispatches story input, advances turn, or mutates local saves when canceling AI text, art, or voice', async () => {
+    // Seed active guest save state in localStorage
+    applyParchmentSavesToLocalStorage([
+      {
+        path: '/usr/advent/checkpoint.glksave',
+        encodedData: 'GUEST_CHECKPOINT_SAVE_PAYLOAD',
+        atime: 1000,
+        mtime: 2000,
+        approxBytes: 29,
+      },
+    ])
+    const savedBefore = localStorage.getItem('/usr/advent/checkpoint.glksave')
+    const metadataBefore = localStorage.getItem('dialog_metadata')
+
+    // Mount live story transcript + active player command prompt with unsent draft
+    document.body.innerHTML = `
+      <div id="windowport">
+        <div class="WindowFrame GridWindow">
+          <div class="GridLine">At End Of Road   Score: 0   Moves: 1</div>
+        </div>
+        <div class="WindowFrame BufferWindow">
+          <div class="BufferWindowInner">
+            <div class="BufferLine">ADVENTURE</div>
+            <div class="BufferLine">&gt; east</div>
+            <div class="BufferLine">You are inside a building, a well house for a large spring.</div>
+            <div class="BufferLine">&gt;<textarea class="Input LineInput">get lamp</textarea></div>
+          </div>
+        </div>
+      </div>
+    `
+    const lineInput = document.querySelector<HTMLTextAreaElement>('textarea.Input.LineInput')!
+    const keypressSpy = vi.fn()
+    const keydownSpy = vi.fn()
+    lineInput.addEventListener('keypress', keypressSpy)
+    lineInput.addEventListener('keydown', keydownSpy)
+
+    const snapshotBefore = readTranscriptSnapshot()
+
+    // 1. Cancel AI Story Companion stream mid-flight
+    const companionAbort = new AbortController()
+    setRequireRuntimeOverride(async () => ({
+      ok: true,
+      scope: {
+        viewKey: 'acct-1',
+        signal: new AbortController().signal,
+        client: {
+          ai: {
+            text: {
+              streamTurn: async () => ({
+                cancel: vi.fn(async () => undefined),
+                async *[Symbol.asyncIterator]() {
+                  yield { type: 'delta', sequence: '1', traceId: 't-cancel', itemIndex: 0, text: 'Consider checking the lamp.' } as NimiLocalAppTextTurnEvent
+                  companionAbort.abort()
+                  yield { type: 'delta', sequence: '2', traceId: 't-cancel', itemIndex: 0, text: '\n- CMD: take lamp' } as NimiLocalAppTextTurnEvent
+                },
+              }),
+            },
+          },
+        },
+      } as unknown as NimiAppScope,
+    }))
+    const textOutcome = await runCompanionStream({
+      mode: 'hint',
+      snapshot: snapshotBefore,
+      signal: companionAbort.signal,
+    })
+    expect(textOutcome.status).toBe('cancelled')
+
+    // 2. Cancel Scene Illustrator job mid-flight
+    const artAbort = new AbortController()
+    const cancelArtJobSpy = vi.fn(async () => ({ job: {} }))
+    setRequireRuntimeOverride(async () => ({
+      ok: true,
+      scope: {
+        viewKey: 'acct-1',
+        signal: new AbortController().signal,
+        client: {
+          ai: {
+            scenarioJobs: {
+              submit: async () => ({
+                job: {
+                  jobId: 'job-art-cancel',
+                  scenarioType: 'image-generate',
+                  status: 'running',
+                  progressPercent: 25,
+                  progressCurrentStep: 1,
+                  progressTotalSteps: 4,
+                  reasonCode: '',
+                  reasonDetail: '',
+                  artifacts: [],
+                  traceId: 'trace-art-cancel',
+                  createdAt: null,
+                  updatedAt: null,
+                } as NimiLocalAppScenarioJob,
+              }),
+              subscribe: async () => ({
+                cancel: vi.fn(async () => undefined),
+                async *[Symbol.asyncIterator]() {
+                  artAbort.abort()
+                  yield {
+                    eventType: 'running',
+                    sequence: '1',
+                    traceId: 'trace-art-cancel',
+                    timestamp: null,
+                    job: { jobId: 'job-art-cancel', status: 'running' },
+                  } as unknown as NimiLocalAppScenarioJobEvent
+                },
+              }),
+              cancel: cancelArtJobSpy,
+              get: vi.fn(),
+            },
+            artifacts: { read: vi.fn() },
+          },
+        },
+      } as unknown as NimiAppScope,
+    }))
+    const artOutcome = await generateSceneIllustration({
+      prompt: 'Well house by a spring',
+      signal: artAbort.signal,
+    })
+    expect(artOutcome.status).toBe('cancelled')
+
+    // 3. Cancel Narrator Voice mid-playback AND on connection-required
+    const voiceAbort = new AbortController()
+    const fakeMp3 = new Uint8Array([73, 68, 51, 3, 0, 0, 0])
+    setRequireRuntimeOverride(async () => ({
+      ok: true,
+      scope: {
+        viewKey: 'acct-1',
+        signal: new AbortController().signal,
+        client: {
+          ai: {
+            scenarioJobs: {
+              submit: async () => ({
+                job: {
+                  jobId: 'job-voice-cancel',
+                  scenarioType: 'speech-synthesize',
+                  status: 'completed',
+                  progressPercent: 100,
+                  progressCurrentStep: 1,
+                  progressTotalSteps: 1,
+                  reasonCode: '',
+                  reasonDetail: '',
+                  artifacts: [
+                    {
+                      artifactId: 'aud-cancel',
+                      mimeType: 'audio/mpeg',
+                      bytes: fakeMp3,
+                      sizeBytes: fakeMp3.byteLength,
+                      sha256: 'abc',
+                      durationMs: 1000,
+                      width: 0,
+                      height: 0,
+                      sampleRateHz: 24000,
+                      channels: 1,
+                    },
+                  ],
+                  traceId: 'trace-voice-cancel',
+                  createdAt: null,
+                  updatedAt: null,
+                } as NimiLocalAppScenarioJob,
+              }),
+              subscribe: vi.fn(),
+              cancel: vi.fn(),
+              get: vi.fn(),
+            },
+            artifacts: { read: vi.fn() },
+          },
+        },
+      } as unknown as NimiAppScope,
+    }))
+    const voiceOutcome = await synthesizeAndPlayNarration({
+      text: snapshotBefore.latestPassage,
+      signal: voiceAbort.signal,
+      playAudio: async (_bytes, _mime, signal) => {
+        voiceAbort.abort()
+        expect(signal?.aborted).toBe(true)
+      },
+    })
+    expect(voiceOutcome.status).toBe('cancelled')
+
+    // Also verify connection-required cancel (user dismisses Nimi Center)
+    setRequireRuntimeOverride(async () => makeBlockedResult('disconnected', 'voice'))
+    const blockedVoice = await synthesizeAndPlayNarration({
+      text: snapshotBefore.latestPassage,
+    })
+    expect(blockedVoice.status).toBe('connection-required')
+
+    // Assert story turn, draft command, and local save files are 100% untouched!
+    expect(keypressSpy).not.toHaveBeenCalled()
+    expect(keydownSpy).not.toHaveBeenCalled()
+    expect(lineInput.value).toBe('get lamp')
+    const snapshotAfter = readTranscriptSnapshot()
+    expect(snapshotAfter).toEqual(snapshotBefore)
+    expect(localStorage.getItem('/usr/advent/checkpoint.glksave')).toBe(savedBefore)
+    expect(localStorage.getItem('dialog_metadata')).toBe(metadataBefore)
   })
 })

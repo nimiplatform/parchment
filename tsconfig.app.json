@@ -1,0 +1,16 @@
+{
+    "extends": "./tsconfig.json",
+    "include": [
+        "src/upstream/asyncglk/src/global.d.ts",
+        "src/types.d.ts",
+        "src/main.ts",
+        "src/common/**/*",
+        "src/nimi/**/*",
+        "src/inform7/*",
+        "src/tools/*"
+    ],
+    "exclude": [
+        "node_modules",
+        "src/iplayif.com"
+    ]
+}

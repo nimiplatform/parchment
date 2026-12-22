@@ -106,11 +106,31 @@ export async function synthesizeAndPlayNarration(input: SynthesizeNarrationInput
     return { status: 'failed', message: 'There is no story passage to read aloud yet.' }
   }
 
-  const guard = await guardNimiRuntime({
-    feature: 'Narrator Voice',
-    action: 'ai',
-    slotId: VOICE_SLOT_ID,
-  })
+  if (input.signal?.aborted) {
+    return { status: 'cancelled' }
+  }
+
+  let guard
+  try {
+    guard = await guardNimiRuntime({
+      feature: 'Narrator Voice',
+      action: 'ai',
+      slotId: VOICE_SLOT_ID,
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
+  }
+  catch (error) {
+    if (input.signal?.aborted) {
+      return { status: 'cancelled' }
+    }
+    if (isNimiConnectionRequiredResult(error)) {
+      return { status: 'connection-required', blocked: error }
+    }
+    return {
+      status: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
   if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }

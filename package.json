@@ -27,8 +27,8 @@
     "lodash-es": "^4.17.21",
     "path-browserify-esm": "^1.0.4",
     "pretty-bytes": "^7.0.0",
-    "@nimiplatform/sdk": "^0.26.0",
-    "@nimiplatform/app-shell": "^0.26.0"
+    "@nimiplatform/sdk": "^0.27.0",
+    "@nimiplatform/app-shell": "^0.27.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
@@ -57,7 +57,7 @@
     "typescript-plugin-css-modules": "^5.2.0",
     "vite": "^8.4.2",
     "vitest": "^5.1.2",
-    "@nimiplatform/app-tools": "^0.17.0",
+    "@nimiplatform/app-tools": "^0.18.0",
     "@nimiplatform/nimi-coding": "^0.7.1"
   },
   "scripts": {
@@ -67,6 +67,7 @@
     "dev:shell": "nimi-app dev",
     "build": "vite build",
     "build:web": "vite build --mode web",
+    "build:web:release": "node ./scripts/build-web-release.mjs",
     "build:upstream": "node ./build.js",
     "check-compat": "tests/check-compat.sh",
     "inform7": "tools/package-inform7.sh",
@@ -78,7 +79,8 @@
     "sync": "nimi-app sync",
     "test": "vitest run",
     "test:app": "vitest run",
-    "test:upstream": "./tests/runtests.sh"
+    "test:upstream": "./tests/runtests.sh",
+    "typecheck": "tsc --noEmit -p tsconfig.app.json && svelte-check --tsconfig ./tsconfig.app.json"
   },
   "browserslist": [
     "> 0.2% and supports es6-module and not ios < 15",

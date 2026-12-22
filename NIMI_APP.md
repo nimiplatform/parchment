@@ -4,7 +4,7 @@ Parchment is a classic Interactive Fiction player for Nimi Desktop and Hosted We
 
 ## First steps
 
-1. Open Parchment and immediately click **choose a story file on your device** (or drag and drop a storyfile onto the window, or enter a story URL) to play right away—no sign-in or Nimi PC connection is required for local story playback, light/dark reading themes, or built-in browser `SAVE` / `RESTORE` files.
+1. Open Parchment and immediately click **Play Colossal Cave Adventure (Bundled Story)** to try an offline classic Z-Machine story (`advent.z5`), or click **choose a story file on your device** (or drag and drop a storyfile onto the window, or enter a story URL) to play right away—no sign-in or Nimi PC connection is required for local story playback, light/dark reading themes, or built-in browser `SAVE` / `RESTORE` files.
 2. Click **Companion** in the top-right corner whenever you want help while reading. The side panel reads your live story transcript without disturbing Parchment's classic prompt focus or keyboard input.
 3. Inside the Companion drawer, use **Spoiler-Free Hint**, **Translate & Glossary**, **Command Helper** (turning natural-language ideas into runnable parser commands such as `examine table` with one-click Copy / Fill / Send), or **Journal & Map Recap**. Optionally generate an atmospheric illustration in **Scene & Voice**, listen to the latest passage read aloud, or back up your Adventure Journal and local saves to your Nimi PC in **Journal & Sync**.
 

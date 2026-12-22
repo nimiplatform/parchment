@@ -1,5 +1,6 @@
 import { nimiAppVitePlugin } from '@nimiplatform/app-tools/vite'
 import esbuild from 'esbuild'
+import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +10,9 @@ import { defineConfig, type Plugin } from 'vite'
 
 const repoRoot = path.dirname(fileURLToPath(import.meta.url))
 const enginesCacheDir = path.resolve(repoRoot, '.vite', 'parchment-engines')
+const rootPkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
+  version?: string
+}
 
 const EMGLKEN_ENGINES: Record<string, string> = {
   bocfel: 'node_modules/emglken/build/bocfel.*',
@@ -116,9 +120,12 @@ function svelte4VitePlugin(): Plugin {
 
 /**
  * Builds and serves/emits Parchment's 6 browser-ready Emglken WASM interpreter
- * engines (`bocfel`, `git`, `glulxe`, `hugo`, `scare`, `tads`) under `engines/`.
+ * engines (`bocfel`, `git`, `glulxe`, `hugo`, `scare`, `tads`).
+ *
+ * Emits via `generateBundle` so engines are always present in the bundle output
+ * BEFORE `writeBundle` / `packHostedWeb` runs.
  */
-function parchmentEnginesPlugin(outDir: string): Plugin {
+function parchmentEnginesPlugin(enginesRelDir: string): Plugin {
   return {
     name: 'parchment-emglken-engines',
     async buildStart() {
@@ -149,36 +156,55 @@ function parchmentEnginesPlugin(outDir: string): Plugin {
         }
       })
     },
-    async closeBundle() {
+    async generateBundle() {
       await ensureEmglkenEnginesBuilt()
-      const targetEnginesDir = path.join(outDir, 'engines')
-      await fs.mkdir(targetEnginesDir, { recursive: true })
+      const normalizedRelDir = enginesRelDir.replace(/^\/+|\/+$/g, '')
       const files = await fs.readdir(enginesCacheDir)
       for (const file of files) {
         if (file.endsWith('.js') || file.endsWith('.wasm')) {
-          await fs.copyFile(path.join(enginesCacheDir, file), path.join(targetEnginesDir, file))
+          const source = await fs.readFile(path.join(enginesCacheDir, file))
+          this.emitFile({
+            type: 'asset',
+            fileName: `${normalizedRelDir}/${file}`,
+            source,
+          })
         }
       }
     },
   }
 }
 
-export default defineConfig(({ mode }) => {
-  const isWebCarrier = mode === 'web' || mode === 'web-release' || process.env.NIMI_APP_CARRIER === 'web'
+export default defineConfig(({ command, mode }) => {
+  const isWebRelease = mode === 'web-release'
+  const isWebCarrier = mode === 'web' || isWebRelease || process.env.NIMI_APP_CARRIER === 'web'
   const outDir = path.resolve(repoRoot, isWebCarrier ? 'dist-web' : 'dist/renderer')
+  const releaseVersion =
+    process.env.NIMI_WEB_VERSION?.trim() || rootPkg.version?.trim() || '0.0.0'
+  const enginesRelDir = isWebRelease ? `_releases/${releaseVersion}/engines` : 'engines'
+  const enginesRuntimePath =
+    command === 'serve'
+      ? '/engines/'
+      : isWebRelease
+        ? `/_releases/${releaseVersion}/engines/`
+        : isWebCarrier
+          ? '/engines/'
+          : './engines/'
 
   return {
-    base: './',
+    base: isWebCarrier ? '/' : './',
+    assetsInclude: ['**/*.z5'],
     plugins: [
       nimiAppVitePlugin({
         root: repoRoot,
+        ...(isWebRelease ? { release: true } : {}),
         ...(isWebCarrier ? { env: { NIMI_APP_CARRIER: 'web' } } : {}),
       }),
       svelte4VitePlugin(),
-      parchmentEnginesPlugin(outDir),
+      parchmentEnginesPlugin(enginesRelDir),
     ],
     define: {
       'import.meta.env.VITE_NIMI_MODE': JSON.stringify('1'),
+      __PARCHMENT_ENGINES_PATH__: JSON.stringify(enginesRuntimePath),
     },
     resolve: {
       conditions: ['svelte', 'browser', 'module', 'import', 'default'],

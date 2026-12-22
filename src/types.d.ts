@@ -23,3 +23,5 @@ declare module 'emglken/build/glulxe.js' {
     const Glulxe: EmglkenEngineConstructor
     export default Glulxe
 }
+
+declare const __PARCHMENT_ENGINES_PATH__: string | undefined

@@ -1,6 +1,7 @@
 <script lang="ts">
   import Cookies from 'js-cookie'
   import { onDestroy, onMount } from 'svelte'
+  import { BUNDLED_ADVENTURE_STORY, loadBundledStory } from './bundled-story.js'
   import { extractSuggestedCommands, runCompanionStream } from './companion-ai.js'
   import {
     applyParchmentSavesToLocalStorage,
@@ -42,6 +43,7 @@
   let snapshot: TranscriptSnapshot = readTranscriptSnapshot()
   let showCustomPassageBox = false
   let customPassage = ''
+  let loadingBundledStory = false
 
   // Guide tab state (companion slot)
   let hintLevel: HintLevel = 'gentle'
@@ -169,6 +171,24 @@
     artPromptDirty = false
     voiceTextDirty = false
     refreshTranscript()
+  }
+
+  async function launchBundledStory() {
+    if (loadingBundledStory) {
+      return
+    }
+    loadingBundledStory = true
+    streamError = ''
+    try {
+      await loadBundledStory(BUNDLED_ADVENTURE_STORY)
+      scheduleTranscriptRefresh()
+    }
+    catch (error) {
+      streamError = error instanceof Error ? error.message : String(error)
+    }
+    finally {
+      loadingBundledStory = false
+    }
   }
 
   function handleStyleChange() {
@@ -737,6 +757,14 @@
             </span>
             {#if snapshot.source !== 'live'}
               <div class="nimi-inline-actions">
+                <button
+                  type="button"
+                  class="nimi-link-btn"
+                  disabled={loadingBundledStory}
+                  on:click={launchBundledStory}
+                >
+                  {loadingBundledStory ? 'Loading Adventure…' : 'Play Colossal Cave Adventure'}
+                </button>
                 <button type="button" class="nimi-link-btn" on:click={loadSampleExcerpt}>
                   Load sample excerpt
                 </button>

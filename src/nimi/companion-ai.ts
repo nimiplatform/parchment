@@ -185,11 +185,32 @@ export async function runCompanionStream(input: RunCompanionStreamInput): Promis
     }
   }
 
-  const guard = await guardNimiRuntime({
-    feature: featureLabelForMode(input.mode),
-    action: 'ai',
-    slotId: COMPANION_SLOT_ID,
-  })
+  if (input.signal?.aborted) {
+    return { status: 'cancelled', partialText: '' }
+  }
+
+  let guard
+  try {
+    guard = await guardNimiRuntime({
+      feature: featureLabelForMode(input.mode),
+      action: 'ai',
+      slotId: COMPANION_SLOT_ID,
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
+  }
+  catch (error) {
+    if (input.signal?.aborted) {
+      return { status: 'cancelled', partialText: '' }
+    }
+    if (isNimiConnectionRequiredResult(error)) {
+      return { status: 'connection-required', blocked: error }
+    }
+    return {
+      status: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+      partialText: '',
+    }
+  }
   if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }

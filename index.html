@@ -21,6 +21,11 @@
             <label id="custom-file-upload" for="file-upload" tabindex="0" role="button">
                 <p>Or, click or drop here to play a story file on your device</p>
             </label>
+            <div id="bundled-story-section">
+                <button id="play-bundled-story-button" type="button">Play Colossal Cave Adventure (Bundled Story)</button>
+                <p class="parchment-bundled-hint">Classic Z-Machine interactive fiction (<code>advent.z5</code>) — play, explore, and SAVE / RESTORE offline.</p>
+                <p id="play-bundled-story-error" role="alert"></p>
+            </div>
             <p class="parchment-formats-hint">Supports Z-Machine (.z3–.z8, .zblorb), Glulx (.ulx, .gblorb), TADS (.gam, .t3), Hugo (.hex), and ADRIFT 4 (.taf)</p>
             <input id="file-upload" type="file" style="display: none"/>
             <noscript><p>Parchment requires Javascript. Please enable it in your browser.</p></noscript>

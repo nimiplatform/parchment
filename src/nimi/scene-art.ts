@@ -283,11 +283,31 @@ export async function generateSceneIllustration(
     }
   }
 
-  const guard = await guardNimiRuntime({
-    feature: 'Scene Illustrator',
-    action: 'ai',
-    slotId: ART_SLOT_ID,
-  })
+  if (input.signal?.aborted) {
+    return { status: 'cancelled' }
+  }
+
+  let guard
+  try {
+    guard = await guardNimiRuntime({
+      feature: 'Scene Illustrator',
+      action: 'ai',
+      slotId: ART_SLOT_ID,
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
+  }
+  catch (error) {
+    if (input.signal?.aborted) {
+      return { status: 'cancelled' }
+    }
+    if (isNimiConnectionRequiredResult(error)) {
+      return { status: 'connection-required', blocked: error }
+    }
+    return {
+      status: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
   if (isNimiConnectionRequiredResult(guard)) {
     return { status: 'connection-required', blocked: guard }
   }

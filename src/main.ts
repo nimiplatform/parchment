@@ -5,7 +5,8 @@ import './nimi/jquery-global.js'
 import './nimi/bootstrap.js'
 // 3. Boot upstream ParchmentLauncher.
 import './common/launcher.js'
-// 4. Mount the collapsible Nimi Story Companion side panel.
+// 4. Mount the collapsible Nimi Story Companion side panel and bundled free story launcher.
+import { attachBundledStoryButton } from './nimi/bundled-story.js'
 import { mountNimiCompanion } from './nimi/mount-companion.js'
 
 interface ParchmentRuntimeWindow extends Window {
@@ -49,6 +50,7 @@ function attachStoryDragAndDrop() {
 
 const boot = () => {
   attachStoryDragAndDrop()
+  attachBundledStoryButton()
   mountNimiCompanion()
 }
 

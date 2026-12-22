@@ -5,6 +5,8 @@ import {
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   requireNimiRuntime,
   waitForNimiShell,
+  type NimiAppScope,
+  type NimiAppSessionSnapshot,
   type NimiRequireRuntimeOptions,
   type NimiRequireRuntimeResult,
   type NimiScopeChangeReason,
@@ -65,13 +67,92 @@ export function getActiveNimiOperationCount(): number {
   return activeCancelHandlers.size
 }
 
+const NIMI_REVOCATION_REASON_CODES = new Set([
+  'RUNTIME_CLIENT_SOURCE_PAUSED',
+  'RUNTIME_CLIENT_NOT_ADMITTED',
+  'SOURCE_NOT_ALLOWED',
+  'RUNTIME_CLIENT_CONTEXT_INVALID',
+  'PRIMARY_RUNTIME_BINDING_CHANGED',
+  'RUNTIME_CLIENT_SOURCE_CHANGED',
+])
+
+export function isSnapshotRevoked(snapshot: NimiAppSessionSnapshot | null | undefined): boolean {
+  if (!snapshot) {
+    return false
+  }
+  if (snapshot.pendingRevocation) {
+    return true
+  }
+  const reasonCode = snapshot.issue?.reasonCode
+  return typeof reasonCode === 'string' && NIMI_REVOCATION_REASON_CODES.has(reasonCode)
+}
+
+function isExplicitSignedOutSnapshot(snapshot: NimiAppSessionSnapshot | null | undefined): boolean {
+  return Boolean(
+    snapshot &&
+      snapshot.identity?.status === 'signed-out' &&
+      !isSnapshotRevoked(snapshot) &&
+      snapshot.runtime?.status === 'disconnected' &&
+      snapshot.runtime.reason === 'signed-out',
+  )
+}
+
+/**
+ * Resolves the stable scope/view key for `<nimi-shell>`, strictly following
+ * `detail.viewKey ?? snapshot?.webView?.viewKey ?? scope?.viewKey ?? null`.
+ *
+ * Prefers the persistent `webView.viewKey` (`web-*`) over per-connection
+ * `scope.viewKey` (`connection-*`) so transient Web reconnects with a fresh
+ * connection scope do not trigger false account-switch wipes. NEVER falls back
+ * to `snapshot.identity.viewKey` (`identity-*`), which belongs to a separate
+ * namespace.
+ */
+export function resolveShellViewKey(
+  shell: NimiShellElement | null,
+  detail?: {
+    readonly viewKey?: string | null
+    readonly scope?: Pick<NimiAppScope, 'viewKey'> | null
+    readonly snapshot?: NimiAppSessionSnapshot | null
+  } | null,
+): string | null {
+  const detailViewKey = typeof detail?.viewKey === 'string' && detail.viewKey.trim() ? detail.viewKey : null
+  if (detailViewKey) {
+    return detailViewKey
+  }
+  const hasExplicitNullScope = Boolean(detail && 'scope' in detail && detail.scope === null)
+  if (detail && 'viewKey' in detail && detail.viewKey === null && hasExplicitNullScope) {
+    return null
+  }
+  const snapshot = detail && 'snapshot' in detail ? detail.snapshot ?? null : shell?.snapshot ?? null
+  const webViewKey =
+    typeof snapshot?.webView?.viewKey === 'string' && snapshot.webView.viewKey.trim()
+      ? snapshot.webView.viewKey
+      : null
+  if (webViewKey) {
+    return webViewKey
+  }
+  const scope =
+    detail && 'scope' in detail
+      ? detail.scope
+      : snapshot
+        ? snapshot.runtime?.status === 'connected'
+          ? snapshot.runtime.scope ?? shell?.scope ?? null
+          : snapshot.webView?.scope ?? null
+        : shell?.scope ?? null
+  const scopeViewKey = typeof scope?.viewKey === 'string' && scope.viewKey.trim() ? scope.viewKey : null
+  if (scopeViewKey) {
+    return scopeViewKey
+  }
+  return null
+}
+
 /**
  * Determines whether a `nimi:scope-change` event with `scope === null` represents
  * a transient disconnect where user workspace state and private caches should be
  * retained (aborting only active in-flight AI operations).
  *
- * Only explicit sign-out, revocation, or non-retained disconnects (`retained === false`)
- * clear in-memory private Nimi PC caches.
+ * Only explicit sign-out, revocation, manual disconnect, session change, or
+ * non-retained disconnects (`retained === false`) clear in-memory private Nimi PC caches.
  */
 export function isTransientScopeDisconnect(detail?: {
   readonly retained?: boolean
@@ -80,14 +161,19 @@ export function isTransientScopeDisconnect(detail?: {
   if (!detail) {
     return true
   }
-  if (detail.reason === 'signed-out' || detail.reason === 'revoked') {
+  if (
+    detail.reason === 'signed-out' ||
+    detail.reason === 'revoked' ||
+    detail.reason === 'manual-disconnect' ||
+    detail.reason === 'session-changed'
+  ) {
+    return false
+  }
+  if (detail.retained === false) {
     return false
   }
   if (detail.retained === true || detail.reason === 'transient-disconnect') {
     return true
-  }
-  if (detail.retained === false || detail.reason === 'manual-disconnect') {
-    return false
   }
   return true
 }
@@ -110,9 +196,10 @@ export function readPassiveShellState(shell: NimiShellElement | null): NimiSessi
 
   const scope = shell.scope
   const snapshot = shell.snapshot
-  const connected = Boolean(scope && snapshot?.runtime?.status === 'connected')
-  const viewKey =
-    scope?.viewKey ?? (snapshot?.identity?.status === 'signed-in' ? snapshot.identity.viewKey : null)
+  const connected = Boolean(
+    scope && snapshot?.runtime?.status === 'connected' && !isSnapshotRevoked(snapshot),
+  )
+  const viewKey = resolveShellViewKey(shell)
   const displayName =
     snapshot?.identity?.status === 'signed-in'
       ? snapshot.identity.user?.displayName ?? snapshot.runtime?.displayName ?? null
@@ -172,6 +259,8 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
   let attachedShell: NimiShellElement | null = null
   let detachKeyboardIsolation: (() => void) | null = null
   let previousViewKey: string | null = null
+  let revoked = false
+  let hadSignedInOrDisconnectedSession = false
 
   const emitState = () => {
     if (disposed) {
@@ -183,18 +272,28 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
   const handleScopeChange = (event: Event) => {
     const detail = (
       event as CustomEvent<{
-        scope?: unknown
+        scope?: Pick<NimiAppScope, 'viewKey'> | null
         viewKey?: string | null
         retained?: boolean
         reason?: NimiScopeChangeReason
       }>
     ).detail
     const nextScope = detail && 'scope' in detail ? detail.scope : attachedShell?.scope ?? null
-    const nextViewKey = detail?.viewKey ?? (nextScope ? attachedShell?.scope?.viewKey ?? null : null)
+    const nextViewKey = resolveShellViewKey(attachedShell, detail)
 
     if (!nextScope) {
       abortAllActiveNimiOperations()
+      if (previousViewKey && nextViewKey && previousViewKey !== nextViewKey) {
+        revoked = false
+        previousViewKey = nextViewKey
+        hadSignedInOrDisconnectedSession = true
+        options.onScopeCleared('account-switched')
+        emitState()
+        return
+      }
       if (isTransientScopeDisconnect(detail)) {
+        previousViewKey = nextViewKey ?? previousViewKey
+        hadSignedInOrDisconnectedSession = true
         options.onTransientDisconnect?.()
         emitState()
         return
@@ -208,14 +307,38 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
             : detail?.reason === 'manual-disconnect'
               ? 'manual-disconnect'
               : 'session-changed'
+      if (clearReason === 'revoked') {
+        const alreadyRevoked = revoked
+        revoked = true
+        hadSignedInOrDisconnectedSession = false
+        if (!alreadyRevoked) {
+          options.onScopeCleared('revoked')
+        }
+        emitState()
+        return
+      }
+      // Explicit sign-out clears any pending revocation and session state;
+      // manual disconnect keeps signed-in session awareness for a subsequent
+      // `nimi:state-change`-only sign-out.
+      revoked = false
+      hadSignedInOrDisconnectedSession =
+        clearReason === 'manual-disconnect' ||
+        (clearReason === 'session-changed' &&
+          attachedShell?.snapshot?.identity?.status === 'signed-in')
       options.onScopeCleared(clearReason)
       emitState()
       return
     }
 
+    revoked = false
+    hadSignedInOrDisconnectedSession = true
     if (previousViewKey && nextViewKey && previousViewKey !== nextViewKey) {
       abortAllActiveNimiOperations()
       options.onScopeCleared('account-switched')
+    }
+    else if (previousViewKey && !nextViewKey) {
+      abortAllActiveNimiOperations()
+      options.onScopeCleared('session-changed')
     }
     previousViewKey = nextViewKey
     if (nextViewKey) {
@@ -226,14 +349,76 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
 
   const handleRevoked = () => {
     abortAllActiveNimiOperations()
+    revoked = true
     previousViewKey = null
+    hadSignedInOrDisconnectedSession = false
     options.onScopeCleared('revoked')
     emitState()
   }
 
-  const handleDisconnected = () => {
+  const handleDisconnected = (event: Event) => {
+    const detail = (
+      event as CustomEvent<{
+        manual?: boolean
+        retained?: boolean
+      }>
+    ).detail
     abortAllActiveNimiOperations()
-    options.onTransientDisconnect?.()
+    if (detail?.manual === true) {
+      hadSignedInOrDisconnectedSession = true
+    }
+    if (detail?.retained !== false && detail?.manual !== true) {
+      options.onTransientDisconnect?.()
+    }
+    emitState()
+  }
+
+  const handleStateChange = (event: Event) => {
+    const snapshot =
+      (event as CustomEvent<{ snapshot?: NimiAppSessionSnapshot }>).detail?.snapshot ??
+      attachedShell?.snapshot
+
+    if (snapshot) {
+      // Check revocation BEFORE explicit signed-out so a same-tick revocation
+      // (`pendingRevocation` or revocation reason code) never prematurely resets
+      // `revoked` or emits a spurious `signed-out` clear.
+      if (isSnapshotRevoked(snapshot)) {
+        const wasActive = !revoked && (previousViewKey !== null || hadSignedInOrDisconnectedSession)
+        revoked = true
+        previousViewKey = null
+        hadSignedInOrDisconnectedSession = false
+        if (wasActive) {
+          abortAllActiveNimiOperations()
+          options.onScopeCleared('revoked')
+        }
+      }
+      else if (isExplicitSignedOutSnapshot(snapshot)) {
+        if (revoked || hadSignedInOrDisconnectedSession || previousViewKey !== null) {
+          revoked = false
+          previousViewKey = null
+          hadSignedInOrDisconnectedSession = false
+          abortAllActiveNimiOperations()
+          options.onScopeCleared('signed-out')
+        }
+      }
+      else if (snapshot.identity?.status !== 'signed-out') {
+        if (
+          snapshot.identity?.status === 'signed-in' ||
+          (snapshot.runtime?.status === 'disconnected' &&
+            snapshot.runtime.reason === 'manual-disconnect')
+        ) {
+          hadSignedInOrDisconnectedSession = true
+        }
+        const snapshotViewKey = resolveShellViewKey(attachedShell, { snapshot })
+        if (previousViewKey && snapshotViewKey && previousViewKey !== snapshotViewKey) {
+          revoked = false
+          previousViewKey = snapshotViewKey
+          abortAllActiveNimiOperations()
+          options.onScopeCleared('account-switched')
+        }
+      }
+    }
+
     emitState()
   }
 
@@ -246,17 +431,25 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
       return
     }
     attachedShell = shell
-    previousViewKey = shell.scope?.viewKey ?? null
+    revoked = isSnapshotRevoked(shell.snapshot)
+    previousViewKey = resolveShellViewKey(shell)
+    hadSignedInOrDisconnectedSession = Boolean(
+      shell.scope ||
+        previousViewKey !== null ||
+        shell.snapshot?.identity?.status === 'signed-in' ||
+        (shell.snapshot?.runtime?.status === 'disconnected' &&
+          shell.snapshot.runtime.reason === 'manual-disconnect'),
+    )
     detachKeyboardIsolation = attachNimiShellKeyboardIsolation(shell)
 
     shell.addEventListener('nimi:ready', handleGenericChange)
-    shell.addEventListener('nimi:state-change', handleGenericChange)
+    shell.addEventListener('nimi:state-change', handleStateChange)
     shell.addEventListener('nimi:slot-change', handleGenericChange)
     shell.addEventListener('nimi:scope-change', handleScopeChange)
     shell.addEventListener('nimi:revoked', handleRevoked)
     shell.addEventListener('nimi:disconnected', handleDisconnected)
 
-    if (previousViewKey) {
+    if (shell.scope && previousViewKey && !revoked) {
       options.onAccountConnected?.(previousViewKey)
     }
     emitState()
@@ -290,7 +483,7 @@ export function startPassiveNimiShellObserver(options: PassiveShellObserverOptio
     detachKeyboardIsolation = null
     if (attachedShell) {
       attachedShell.removeEventListener('nimi:ready', handleGenericChange)
-      attachedShell.removeEventListener('nimi:state-change', handleGenericChange)
+      attachedShell.removeEventListener('nimi:state-change', handleStateChange)
       attachedShell.removeEventListener('nimi:slot-change', handleGenericChange)
       attachedShell.removeEventListener('nimi:scope-change', handleScopeChange)
       attachedShell.removeEventListener('nimi:revoked', handleRevoked)
